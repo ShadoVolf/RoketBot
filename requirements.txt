@@ -1,0 +1,6 @@
+# Зависимости RocketBot (Python 3.10+)
+requests>=2.31
+SQLAlchemy>=2.0
+PyMySQL>=1.1
+cryptography>=42.0
+reportlab>=4.0

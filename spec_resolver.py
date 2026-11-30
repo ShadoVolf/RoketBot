@@ -1,0 +1,126 @@
+"""Разрешение имени спецификации по свободному вводу.
+
+Логика повторяет Assistant/archive_tools.resolve_spec_name из DashBoard_New:
+  * нормализация похожих букв (Р/R/P, К/K, М/M, запятая/точка, тире);
+  * сопоставление по наборам «ключей» (токенов) имени;
+  * точное совпадение -> подстрока -> список кандидатов.
+
+Отдельно важен случай «рк507-98.415м-220» (кириллица, запятая вместо точки)
+против «RK507-98.415M-220» в БД.
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterable, Optional
+
+# Похожие буквы: пользователь с клавиатуры набирает и кириллицу, и латиницу.
+_TRANSLIT = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
+    "О": "O", "Р": "P", "С": "C", "Т": "T", "У": "Y", "Х": "X",
+    "а": "a", "в": "b", "е": "e", "к": "k", "м": "m", "н": "h",
+    "о": "o", "р": "p", "с": "c", "т": "t", "у": "y", "х": "x",
+    "ё": "e", "Ё": "E",
+})
+_CANON = str.maketrans({",": ".", "–": "-", "—": "-", "": ""})
+
+
+def _clean(s: str) -> str:
+    s = (s or "").strip().lower().replace("ё", "е")
+    s = s.translate(_CANON)
+    return re.sub(r"\s+", "", s)
+
+
+def _keys(name: str) -> set[str]:
+    """Набор ключей имени: как набрано + полная транслитерация."""
+    base = _clean(name)
+    if not base:
+        return set()
+    return {base, base.translate(_TRANSLIT)}
+
+
+def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
+    """Найти каноническое имя спецификации.
+
+    Возвращает:
+      {'spc': str, 'matched': 'exact'|'partial'}          — однозначно
+      {'spc': None, 'candidates': [...], 'error': str}    — нет/неоднозначно
+    """
+    q = (query or "").strip()
+    if not q:
+        return {"spc": None, "candidates": [], "error": "Спецификация не указана"}
+
+    q_keys = _keys(q)
+    if not q_keys:
+        return {"spc": None, "candidates": [], "error": f"Пустой ключ для {q!r}"}
+
+    names = [n.strip() for n in all_names if n and str(n).strip()]
+    if not names:
+        return {"spc": q, "candidates": [], "note": "Справочник спецификаций пуст, используем как есть"}
+
+    def nkeys(n: str) -> set[str]:
+        return _keys(n)
+
+    # 1) точное совпадение: пересечение наборов ключей
+    exact = [n for n in names if nkeys(n) & q_keys]
+    if len(exact) == 1:
+        return {"spc": exact[0], "matched": "exact", "query": q}
+    if len(exact) > 1:
+        for n in exact:
+            if n.casefold() == q.casefold():
+                return {"spc": n, "matched": "exact", "query": q}
+        return {
+            "spc": None,
+            "candidates": exact[:20],
+            "error": f"Несколько спецификаций совпадают с {q!r}",
+            "hint": "Уточните имя: " + ", ".join(exact[:5]),
+        }
+
+    # 2) подстрока по любому ключу
+    partial = []
+    for n in names:
+        nk = nkeys(n)
+        if any(qk in item or item in qk for qk in q_keys for item in nk):
+            partial.append(n)
+    partial.sort(
+        key=lambda n: min(abs(len(a) - len(b)) for a in nkeys(n) for b in q_keys))
+
+    if len(partial) == 1:
+        return {"spc": partial[0], "matched": "partial", "query": q}
+    if len(partial) > 1:
+        best = partial[0]
+        best_dist = min(abs(len(a) - len(b)) for a in nkeys(best) for b in q_keys)
+        close = [
+            n for n in partial
+            if min(abs(len(a) - len(b)) for a in nkeys(n) for b in q_keys)
+            <= best_dist + 1
+        ]
+        if len(close) == 1:
+            return {"spc": close[0], "matched": "partial", "query": q}
+        return {
+            "spc": None,
+            "candidates": partial[:20],
+            "error": f"Несколько спецификаций похожи на {q!r}",
+            "hint": "Уточните: " + ", ".join(partial[:8]),
+        }
+
+    return {
+        "spc": None,
+        "candidates": [],
+        "error": f"Спецификация {q!r} не найдена",
+        "hint": "Проверьте буквы (Р/R/P, К/K, М/M) и точку/запятую в номере",
+    }
+
+
+# Код спецификации вида РК507-98.415М-220 (как в Assistant/spec_parser.py).
+SPEC_CODE_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-я0-9])"
+    r"([A-Za-zА-Яа-я]{1,4}\d{2,4}[-–—]\d{1,4}[.,]\d{1,4}[A-Za-zА-Яа-я]?"
+    r"(?:[-–—]\d{1,6})?)"
+    r"(?![A-Za-zА-Яа-я0-9])"
+)
+
+
+def extract_spec_code(text: str) -> Optional[str]:
+    """Вытащить из текста код спецификации (первый найденный)."""
+    m = SPEC_CODE_RE.search(text or "")
+    return m.group(1) if m else None

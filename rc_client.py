@@ -1,0 +1,254 @@
+"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
+
+Зачем свой клиент:
+  * нужен upload файлов (PDF в чат) — библиотека RocketChatBot этого не умеет;
+  * polling вместо DDP-сокета — меньше зависимостей, проще деплой отдельным
+    сервером (systemd/docker), устойчивее к разрывам соединения.
+
+Используемые endpoints:
+  POST /api/v1/login
+  GET  /api/v1/im.list                       — личные чаты бота
+  GET  /api/v1/im.history                    — история личных чатов
+  GET  /api/v1/channels.list.joined          — публичные каналы бота
+  GET  /api/v1/channels.history
+  GET  /api/v1/groups.list                   — приватные группы бота
+  GET  /api/v1/groups.history
+  POST /api/v1/chat.postMessage              — отправка сообщения
+  POST /api/v1/rooms.upload/<room_id>        — отправка файла (PDF)
+"""
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from typing import Any, Iterator, Optional
+
+import requests
+
+log = logging.getLogger(__name__)
+
+HISTORY_PAGE_SIZE = 50
+
+
+class RocketChatError(RuntimeError):
+    """Ошибка REST API Rocket.Chat."""
+
+
+@dataclass(frozen=True)
+class Incoming:
+    """Входящее сообщение из любого чата, где состоит бот."""
+
+    room_id: str
+    room_type: str          # 'dm' | 'channel' | 'group'
+    room_name: str
+    user_id: str
+    username: str
+    text: str
+    ts: str                 # ISO-время сообщения (для курсора poll-а)
+    mentioned_bot: bool
+
+
+def _ts_str(msg: dict) -> str:
+    """ts приходит либо строкой ISO, либо {'$date': millis}."""
+    ts = msg.get("ts")
+    if isinstance(ts, dict):
+        ms = ts.get("$date")
+        if isinstance(ms, (int, float)):
+            from datetime import datetime, timezone
+            return (
+                datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+                .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            )
+    return str(ts or "")
+
+
+class RocketChatClient:
+    def __init__(self, url: str, username: str, password: str,
+                 timeout: float = 15.0) -> None:
+        if not url or not username or not password:
+            raise RocketChatError(
+                "RC_URL / RC_BOT_USER / RC_BOT_PASSWORD не заданы (см. .env.example)")
+        self.base_url = url.rstrip("/")
+        self.timeout = timeout
+        self.bot_username = username
+        self.user_id: Optional[str] = None
+        self.session = requests.Session()
+        self._login(username, password)
+        # room_id -> ts последнего обработанного сообщения
+        self._cursors: dict[str, str] = {}
+
+    # ------------------------------------------------------------------ core
+    def _login(self, username: str, password: str) -> None:
+        try:
+            resp = self.session.post(
+                f"{self.base_url}/api/v1/login",
+                json={"user": username, "password": password},
+                timeout=self.timeout,
+            )
+            data = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            raise RocketChatError(f"Не удалось подключиться к {self.base_url}: {e}") from e
+        if data.get("status") != "success":
+            raise RocketChatError(f"Логин бота не прошёл: {data.get('error', data)}")
+        self.user_id = data["data"]["userId"]
+        self.session.headers.update({
+            "X-Auth-Token": data["data"]["authToken"],
+            "X-User-Id": self.user_id,
+        })
+        log.info("Rocket.Chat: вошли как %s (uid=%s)", username, self.user_id)
+
+    def relogin(self) -> None:
+        """Повторный вход после разрыва сессии."""
+        self.session = requests.Session()
+        self._login(self.bot_username, os.environ["RC_BOT_PASSWORD"])
+        self._cursors.clear()
+
+    def _get(self, endpoint: str, **params: Any) -> dict:
+        clean = {k: v for k, v in params.items() if v is not None}
+        resp = self.session.get(
+            f"{self.base_url}/api/v1/{endpoint}", params=clean,
+            timeout=self.timeout)
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise RocketChatError(f"{endpoint}: HTTP {resp.status_code}") from e
+        if not data.get("success"):
+            raise RocketChatError(f"{endpoint}: {data.get('error') or data}")
+        return data
+
+    # ------------------------------------------------------------------ out
+    def send_message(self, room_id: str, text: str) -> None:
+        resp = self.session.post(
+            f"{self.base_url}/api/v1/chat.postMessage",
+            json={"roomId": room_id, "text": text},
+            timeout=self.timeout)
+        data = resp.json()
+        if not data.get("success"):
+            raise RocketChatError(f"chat.postMessage: {data.get('error') or data}")
+
+    def send_long(self, room_id: str, text: str, chunk_limit: int = 3500) -> None:
+        """Отправка длинного текста кусками (по строкам)."""
+        if len(text) <= chunk_limit:
+            self.send_message(room_id, text)
+            return
+        buf: list[str] = []
+        size = 0
+        for line in text.splitlines() or [text]:
+            if buf and size + len(line) + 1 > chunk_limit:
+                self.send_message(room_id, "\n".join(buf))
+                buf, size = [], 0
+            buf.append(line)
+            size += len(line) + 1
+        if buf:
+            self.send_message(room_id, "\n".join(buf))
+
+    def upload_file(self, room_id: str, file_path: str, message: str = "") -> None:
+        """Загрузка файла в чат (PDF и т.п.)."""
+        with open(file_path, "rb") as fh:
+            resp = self.session.post(
+                f"{self.base_url}/api/v1/rooms.upload/{room_id}",
+                data={"msg": message} if message else None,
+                files={"file": (os.path.basename(file_path), fh)},
+                timeout=120)
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise RocketChatError(
+                f"rooms.upload: HTTP {resp.status_code}") from e
+        if not data.get("success"):
+            raise RocketChatError(f"rooms.upload: {data.get('error') or data}")
+
+    # ------------------------------------------------------------------ in
+    def poll(self) -> list[Incoming]:
+        """Собрать новые сообщения из личных чатов, каналов и групп."""
+        updates: list[Incoming] = []
+        updates += self._poll_dms()
+        updates += self._poll_rooms(
+            "channel", "channels.list.joined", "channels.history")
+        updates += self._poll_rooms("group", "groups.list", "groups.history")
+        return updates
+
+    def _poll_dms(self) -> list[Incoming]:
+        try:
+            data = self._get("im.list")
+        except RocketChatError as e:
+            log.warning("im.list недоступен: %s", e)
+            return []
+        out: list[Incoming] = []
+        for room in data.get("ims") or []:
+            rid = room.get("_id")
+            if not rid:
+                continue
+            usernames = [u.get("username") for u in room.get("usernames") or []]
+            other = next((u for u in usernames if u != self.bot_username), rid)
+            for msg in self._fetch_history("im.history", rid):
+                inc = self._to_incoming(msg, "dm", rid, other)
+                if inc:
+                    out.append(inc)
+        return out
+
+    def _poll_rooms(self, room_type: str, list_ep: str, hist_ep: str) -> list[Incoming]:
+        try:
+            data = self._get(list_ep)
+        except RocketChatError as e:
+            log.warning("%s недоступен: %s", list_ep, e)
+            return []
+        key = {"channel": "channels", "group": "groups"}[room_type]
+        out: list[Incoming] = []
+        for room in data.get(key) or []:
+            rid, name = room.get("_id"), room.get("name") or rid_placeholder(room)
+            for msg in self._fetch_history(hist_ep, rid):
+                inc = self._to_incoming(msg, room_type, rid, name)
+                if inc:
+                    out.append(inc)
+        return out
+
+    def _to_incoming(self, msg: dict, room_type: str,
+                     room_id: str, room_name: str) -> Optional[Incoming]:
+        user = msg.get("u") or {}
+        if user.get("_id") == self.user_id:      # собственные сообщения бота
+            return None
+        text = msg.get("msg") or ""
+        mentioned = any(
+            m.get("username") == self.bot_username
+            for m in msg.get("mentions") or []
+        ) or text.lower().startswith(f"@{self.bot_username.lower()}")
+        # в каналах/группах отвечаем только на обращения @bot ...
+        if room_type != "dm" and not mentioned:
+            return None
+        return Incoming(
+            room_id=room_id,
+            room_type=room_type,
+            room_name=room_name,
+            user_id=user.get("_id", ""),
+            username=user.get("username", "?"),
+            text=text,
+            ts=_ts_str(msg),
+            mentioned_bot=mentioned,
+        )
+
+    def _fetch_history(self, endpoint: str, room_id: str) -> Iterator[dict]:
+        """Выдать новые сообщения комнаты; при первом опросе — только курсор."""
+        params: dict[str, Any] = {
+            "roomId": room_id, "count": HISTORY_PAGE_SIZE, "inclusive": "false"}
+        cursor = self._cursors.get(room_id)
+        if cursor:
+            params["latest"] = cursor
+        try:
+            data = self._get(endpoint, **params)
+        except RocketChatError as e:
+            log.warning("%s(%s): %s", endpoint, room_id, e)
+            return iter(())
+        msgs = list(reversed(data.get("messages") or []))  # было: новые сверху
+        if not cursor:
+            # первый опрос: запоминаем позицию, старую историю не обрабатываем
+            if msgs:
+                self._cursors[room_id] = _ts_str(msgs[-1])
+            return iter(())
+        if msgs:
+            self._cursors[room_id] = _ts_str(msgs[-1])
+        return iter(msgs)
+
+
+def rid_placeholder(room: dict) -> str:
+    return room.get("_id") or "?"

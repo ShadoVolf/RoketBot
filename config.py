@@ -1,0 +1,94 @@
+"""Конфигурация RocketBot-сервера.
+
+Порядок приоритетов: переменные окружения > файл .env > значения по умолчанию.
+
+Файл .env кладётся рядом с main.py (см. .env.example).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv(path: Path) -> None:
+    """Мини-загрузчик .env: не переопределяет уже заданные переменные."""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv(_BASE_DIR / ".env")
+
+
+def _get(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _get_int(name: str, default: int) -> int:
+    try:
+        return int(_get(name, str(default)))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Settings:
+    # --- Rocket.Chat -------------------------------------------------------
+    rc_url: str = _get("RC_URL", "https://rc.morion.com.ru")
+    rc_bot_user: str = _get("RC_BOT_USER")
+    rc_bot_password: str = _get("RC_BOT_PASSWORD")
+    poll_interval: float = float(_get_int("RC_POLL_INTERVAL", 2))
+
+    # --- БД (MySQL, как в DashBoard_New) ------------------------------------
+    db_url: str = _get(
+        "DB_URL",
+        # по умолчанию собираем из отдельных переменных
+        (
+            "mysql+pymysql://{user}:{password}@{host}:{port}/{db}?charset=utf8mb4"
+        ).format(
+            user=_get("DB_USER", "root"),
+            password=_get("DB_PASSWORD", ""),
+            host=_get("DB_HOST", "127.0.0.1"),
+            port=_get("DB_PORT", "3306"),
+            db=_get("DB_NAME", "resonator"),
+        ),
+    )
+
+    # --- Схема данных (при несовпадении имён таблиц правится здесь/в .env) --
+    psidata_table: str = _get("DB_PSIDATA_TABLE", "psidata")
+    spec_table: str = _get("DB_SPEC_TABLE", "specification")
+    spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
+    psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
+    protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
+
+    # --- Прочее -------------------------------------------------------------
+    reports_dir: Path = Path(_get("BOT_REPORTS_DIR", str(_BASE_DIR / "reports")))
+    log_level: str = _get("BOT_LOG_LEVEL", "INFO")
+    max_rows_in_chat: int = _get_int("BOT_MAX_ROWS_IN_CHAT", 60)
+    pdf_font_dirs: tuple = field(
+        default_factory=lambda: tuple(
+            p
+            for p in (
+                _get("BOT_FONTS_DIR", str(_BASE_DIR / "fonts")),
+                "/usr/share/fonts/truetype/dejavu",
+                "/usr/share/fonts/dejavu",
+                "/Library/Fonts",
+                "C:/Windows/Fonts",
+            )
+            if p
+        )
+    )
+
+
+SETTINGS = Settings()

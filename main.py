@@ -1,26 +1,109 @@
-# This is a sample Python script.
+#!/usr/bin/env python3
+"""RocketBot — отдельный сервер бота для Rocket.Chat.
 
-# Press Shift+F10 to execute it or replace it with your code.
-# Press Double Shift to search everywhere for classes, files, tool windows, actions, and settings.
-import os
-from RocketChatBot import RocketChatBot
-import dearpygui.dearpygui as dpg
-import dearpygui.demo as demo
-def greet(msg, user, channel_id):
-    bot.send_message('hello @' + user, channel_id)
+Реализует часть функционала ассистента DashBoard_New (модуль Assistant):
+  * таблица спецификации по названию («спецификация РК507-98.415М-220»);
+  * список спецификаций;
+  * печать протокола измерений в PDF и отправка файла в чат
+    (по МСК и/или номерам резонаторов, по ID сохранённого протокола).
+
+Работает автономно: опрашивает REST API Rocket.Chat (polling) и читает
+производственную MySQL-БД. Запуск: python main.py [--check]
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+
+from config import SETTINGS
+from handlers import CommandHandler
+from rc_client import RocketChatClient, RocketChatError
+
+log = logging.getLogger("rocketbot")
 
 
-
-# Press the green button in the gutter to run the script.
-if __name__ == '__main__':
-    bot = RocketChatBot("MeasureBot", 'NxTMbsmABhKzE_Z', 'https://rc.morion.com.ru')
-    bot.add_auto_answer(['good news', 'i have good news', ],
-                        ['hell yeah!', 'tell me, tell me!', 'you are already good news ;)', ])
-    bot.unknow_command = ['I do not know what you want me to do...', 'I\'m almost sure I\'m not programmed to do that',
-                          'I have no idea how to do that so here is a hug :hugging:']
-    bot.send_message("Start", channel_id='PKRF_Data')
-    bot.add_dm_handler(['hey', 'hello', ], greet)
+def _setup_logging() -> None:
+    logging.basicConfig(
+        level=getattr(logging, SETTINGS.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
 
 
+def _check() -> int:
+    """Проверка окружения: Rocket.Chat + БД. Код 0 — всё в порядке."""
+    ok = True
+    print(f"Rocket.Chat: {SETTINGS.rc_url}")
+    try:
+        client = RocketChatClient(
+            SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
+        print(f"  OK: вошли как {client.bot_username}")
+    except RocketChatError as e:
+        ok = False
+        print(f"  FAIL: {e}")
 
-# See PyCharm help at https://www.jetbrains.com/help/pycharm/
+    print(f"БД: {SETTINGS.db_url.split('@')[-1]}")
+    import db
+    if db.db_available():
+        try:
+            specs = __import__("spec_service").load_spec_names()
+            print(f"  OK: спецификаций в справочнике: {len(specs)}")
+        except Exception as e:
+            ok = False
+            print(f"  FAIL: {e}")
+    else:
+        ok = False
+        print("  FAIL: БД недоступна (проверьте DB_URL / DB_HOST, DB_USER, ...)")
+
+    print(f"Папка отчётов PDF: {SETTINGS.reports_dir}")
+    print("Шрифты:", "ок" if __import__("pdf_render")._register_fonts()[0]
+          not in (None, "Helvetica") else "не найден шрифт с кириллицей (см. README)")
+    return 0 if ok else 1
+
+
+def run() -> None:
+    client = RocketChatClient(
+        SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
+    handler = CommandHandler(client)
+    log.info("Бот запущен: %s (polling каждые %s c)", SETTINGS.rc_url,
+             SETTINGS.poll_interval)
+
+    backoff = SETTINGS.poll_interval
+    try:
+        while True:
+            try:
+                for inc in client.poll():
+                    handler.handle(inc)
+                backoff = SETTINGS.poll_interval
+            except RocketChatError as e:
+                log.error("Rocket.Chat: %s — повторный вход через %s c",
+                          e, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 120)
+                try:
+                    client.relogin()
+                except RocketChatError as e2:
+                    log.error("Повторный вход не удался: %s", e2)
+            except Exception:                            # noqa: BLE001
+                log.exception("Необработанная ошибка цикла")
+                time.sleep(backoff)
+            time.sleep(SETTINGS.poll_interval)
+    except KeyboardInterrupt:
+        log.info("Остановлено пользователем")
+
+
+def main() -> None:
+    _setup_logging()
+    ap = argparse.ArgumentParser(description="RocketBot — бот ассистента для Rocket.Chat")
+    ap.add_argument("--check", action="store_true",
+                    help="проверить подключение к Rocket.Chat и БД и выйти")
+    args = ap.parse_args()
+    if args.check:
+        sys.exit(_check())
+    run()
+
+
+if __name__ == "__main__":
+    main()
