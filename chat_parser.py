@@ -4,6 +4,9 @@
   * «спецификация РК507-98.415М-220» / просто код спецификации сообщением
   * «спецификация pdf РК507-98.415М-220»      — то же + PDF в чат
   * «список спецификаций [текст]»
+  * «температурные интервалы РК507-98.415М-220» — интервалы спецификации
+  * «интервал -30...60 step 5» / «профиль -30...60 step 5» — профиль по имени
+  * «список интервалов [текст]» / «список профилей»
   * «протоколы мск 456» / «найди протоколы на МСК 456»
   * «протокол ID 42» / «42»                    — реквизиты протокола
   * «протокол pdf мск 456 номера JN4450-JN4455» — PDF в чат (МСК + номера)
@@ -30,6 +33,8 @@ _SEARCH_SPEC_RE = re.compile(
     rf"(?:список|покажи|показать|найди|поищи)\s+{_SPEC_WORD}", re.I)
 
 _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
+_INTERVAL_KW_RE = re.compile(r"интервал", re.I)
+_PROFILE_KW_RE = re.compile(r"профил", re.I)
 _MSK_RE = re.compile(r"\b(?:мск|msk)\s*[:№]?\s*([A-Za-zА-Яа-я0-9][\w\-.]*)", re.I)
 _PROTOCOL_ID_RE = re.compile(
     r"(?:протокол\w*[\s№#:]*(?:id\s*)?|id\s*протокол\w*[\s№#:]*)\s*(\d{2,})", re.I)
@@ -112,6 +117,34 @@ def _strip_msk_and_protocol(text: str) -> str:
     return t
 
 
+_INTERVAL_LIST_RE = re.compile(
+    r"(?:список|покажи|показать|какие)\s+.*(?:интервал|профил)"
+    r"|(?:интервал|профил)\w*\s+список", re.I)
+# имя профиля: слово после ключевых, без служебных («температурные», «все»)
+_INTERVAL_STOPWORDS = frozenset((
+    "температурный", "температурные", "температурных", "температура",
+    "температуру", "интервалы", "интервал", "интервала", "интервалах",
+    "профиль", "профиля", "профили", "профилей", "спецификация",
+    "спецификации", "все", "всё", "list",
+))
+
+
+def _extract_interval_target(text: str) -> Optional[str]:
+    """Имя профиля/спецификации после ключевых слов интервала/профиля."""
+    cleaned = text
+    for pat in (r"температурн\w*", r"(?:интервал|профил)\w*",
+                r"спецификац\w*", r"покажи|показать|выведи|вывести"):
+        cleaned = re.sub(pat, " ", cleaned, flags=re.I)
+    for tok in re.split(r"[\s,;]+", cleaned):
+        tok = tok.strip(" :№#()[]{}'\"")
+        if not tok or tok.lower() in _INTERVAL_STOPWORDS:
+            continue
+        if tok.lower() in ("pdf", "пдф"):
+            continue
+        return tok
+    return None
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
@@ -123,6 +156,22 @@ def parse(text: str) -> Optional[dict]:
 
     code = SPEC_CODE_RE.search(t)
     code_val = code.group(1) if code else None
+
+    # --- температурные интервалы / профили --------------------------------
+    if _INTERVAL_KW_RE.search(low) or _PROFILE_KW_RE.search(low):
+        if _INTERVAL_LIST_RE.search(t):
+            m = re.search(r"(?:интервал|профил)\w*\s*[:№]?\s*(.+)", t, re.I)
+            search = ""
+            if m and m.group(1).strip().lower() != "список" \
+                    and not SPEC_CODE_RE.search(m.group(1)):
+                search = (m.group(1) or "").strip()
+            return {"intent": "interval_list", "params": {"search": search}}
+        if code_val:
+            return {"intent": "intervals", "params": {"spc": code_val}}
+        target = _extract_interval_target(t)
+        if target:
+            return {"intent": "intervals", "params": {"profile": target}}
+        return {"intent": "interval_list", "params": {"search": ""}}
 
     # --- спецификации ---------------------------------------------------
     if re.search(rf"{_SPEC_WORD}", low):

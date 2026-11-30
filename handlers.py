@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 
+import interval_service
 import pdf_render
 import protocol_service
 import spec_service
@@ -19,6 +20,9 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `рк507-98.415м-220` — то же, достаточно кода
   • `спецификация pdf РК507-98.415М-220` — таблица + PDF в чат
   • `список спецификаций [текст]` — какие спецификации есть
+  • `температурные интервалы РК507-98.415М-220` — интервалы спецификации
+  • `интервал -30...60 step 5` — профиль интервала со всеми точками
+  • `список интервалов [текст]` — какие температурные профили есть
   • `протоколы мск 456` — сохранённые протоколы по МСК
   • `протокол ID 42` — реквизиты протокола
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
@@ -74,12 +78,43 @@ class CommandHandler:
         if spec.get("error"):
             self.client.send_long(room_id, self._error_text(spec))
             return
-        self.client.send_long(room_id, spec_service.format_spec_message(spec))
+        msg = spec_service.format_spec_message(spec)
+        # температурный интервал спецификации — сразу после таблицы норм
+        if spec.get("profile") or spec.get("interval_name"):
+            try:
+                iv = interval_service.get_intervals_for_spec(spec["spc"])
+                if not iv.get("error") and iv.get("intervals"):
+                    prof = iv["intervals"][0]
+                    msg += "\n\n" + interval_service.format_profile(
+                        prof, "Температурный интервал")
+            except Exception as e:                      # noqa: BLE001
+                log.warning("interval для %s: %s", spec["spc"], e)
+        self.client.send_long(room_id, msg)
         if params.get("pdf"):
             path = pdf_render.spec_pdf(
                 spec, pdf_render.make_filename("spec", spec["spc"]))
             self.client.upload_file(
                 room_id, path, message=f"Спецификация {spec['spc']} (PDF)")
+
+    def _do_intervals(self, room_id: str, params: dict) -> None:
+        if params.get("spc"):
+            res = interval_service.get_intervals_for_spec(params["spc"])
+            self.client.send_long(
+                room_id, interval_service.format_intervals_for_spec(res))
+            return
+        prof = interval_service.get_profile(params.get("profile") or "")
+        if prof.get("error"):
+            self.client.send_long(room_id, self._error_text(prof))
+            return
+        self.client.send_long(
+            room_id, interval_service.format_profile(prof, "Температурный профиль"))
+
+    def _do_interval_list(self, room_id: str, params: dict) -> None:
+        res = interval_service.list_profiles(params.get("search") or "")
+        if res.get("error"):
+            self.client.send_message(room_id, f"[ERR] {res['error']}")
+            return
+        self.client.send_long(room_id, interval_service.format_profiles_list(res))
 
     def _do_protocol_search(self, room_id: str, params: dict) -> None:
         if params.get("protokol_id") and not params.get("msk"):

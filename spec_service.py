@@ -162,6 +162,7 @@ def get_spec(name: str) -> dict:
         "type": row.get("NameR") or "",
         "nominal": row.get("Nominal") or "",
         "profile": row.get("Profile") or "",
+        "interval_name": row.get("IntervalName") or "",
         "count": len(norms),
         "norms": norms,
     }
