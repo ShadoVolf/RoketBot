@@ -125,6 +125,40 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 Номера резонаторов можно перечислять и диапазонами:
 `номера JN4450-JN4455, JN4470`.
 
+## HTTP-сервер оповещений от оборудования (эта ветка)
+
+Ветка `feature/alert-http-server` добавляет отдельный сервис
+`alert_server.py`: оборудование/скрипты отправляют HTTP POST, сервер
+транслирует сообщение в заданный канал Rocket.Chat.
+
+Уровни: `info`/`информация` -> ℹ️ ИНФО, `warning`/`внимание` -> ⚠️ ВНИМАНИЕ,
+`error`/`ошибка` -> ❌ ОШИБКА, `critical`/`авария` -> 🚨 АВАРИЯ.
+
+```bash
+python alert_server.py   # отдельный процесс; порт ALERT_HTTP_PORT
+```
+
+.env:
+```
+ALERT_CHANNEL=alerts          # канал трансляции
+ALERT_HTTP_HOST=0.0.0.0
+ALERT_HTTP_PORT=8085
+ALERT_HTTP_TOKEN=секрет       # необязательно; тогда заголовок X-Alert-Token
+```
+
+Пример запроса:
+
+```bash
+curl -X POST http://localhost:8085/alert \
+  -H 'Content-Type: application/json' \
+  -H 'X-Alert-Token: секрет' \
+  -d '{"level":"авария","source":"Термокамера-3","text":"Превышение температуры"}'
+```
+
+Проверка живости: `GET /health` -> `{"ok": true}`.
+Бот при этом не нужен: сервер использует ту же учётку бота и читает
+только общие модули `rc_client.py` / `config.py`.
+
 ## Отличия от ассистента DashBoard_New
 
 * Без LLM — детерминированный парсер (те же формулировки, что покрывает
