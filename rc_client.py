@@ -197,12 +197,19 @@ class RocketChatClient:
             rid = room.get("_id")
             if not rid:
                 continue
-            usernames = [u.get("username") for u in room.get("usernames") or []]
-            other = next((u for u in usernames if u != self.bot_username), rid)
-            for msg in self._fetch_history("im.history", rid):
-                inc = self._to_incoming(msg, "dm", rid, other)
-                if inc:
-                    out.append(inc)
+            try:
+                # usernames: список строк либо объектов-участников (версии RC)
+                usernames = [
+                    u if isinstance(u, str) else (u.get("username") or "")
+                    for u in room.get("usernames") or []
+                ]
+                other = next((u for u in usernames if u != self.bot_username), rid)
+                for msg in self._fetch_history("im.history", rid):
+                    inc = self._to_incoming(msg, "dm", rid, other)
+                    if inc:
+                        out.append(inc)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("im-комната %s пропущена: %s", rid, e)
         return out
 
     def _poll_rooms(self, room_type: str, list_ep: str, hist_ep: str) -> list[Incoming]:
@@ -215,10 +222,13 @@ class RocketChatClient:
         out: list[Incoming] = []
         for room in data.get(key) or []:
             rid, name = room.get("_id"), room.get("name") or rid_placeholder(room)
-            for msg in self._fetch_history(hist_ep, rid):
-                inc = self._to_incoming(msg, room_type, rid, name)
-                if inc:
-                    out.append(inc)
+            try:
+                for msg in self._fetch_history(hist_ep, rid):
+                    inc = self._to_incoming(msg, room_type, rid, name)
+                    if inc:
+                        out.append(inc)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("%s %s пропущена: %s", room_type, rid, e)
         return out
 
     def _to_incoming(self, msg: dict, room_type: str,
