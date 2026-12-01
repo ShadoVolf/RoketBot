@@ -20,12 +20,16 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from spec_resolver import SPEC_CODE_RE
+from spec_resolver import SPEC_CODE_RE, SPEC_MODEL_RE
 
 _SPEC_WORD = r"(?:спецификац\w*|спек\w*|spc|spec)"
 _PDF_KW_RE = re.compile(r"\b(?:pdf|пдф)\b|напечат\w*|распечат\w*|печать", re.I)
 
 _HELP_RE = re.compile(r"^\s*(?:/start|help|помощь|команды|\?)\s*$", re.I)
+# «чистый» код спецификации без граничных условий (для fullmatch-проверок)
+_BARE_CODE_PAT = SPEC_CODE_RE.pattern.replace(
+    r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
+    r"(?![A-Za-zА-Яа-я0-9])", "")
 _SPEC_LIST_RE = re.compile(
     rf"(?:список|покажи|показать|какие)\s+{_SPEC_WORD}"
     rf"|{_SPEC_WORD}\w*\s+список", re.I)
@@ -185,9 +189,14 @@ def parse(text: str) -> Optional[dict]:
     if re.search(rf"{_SPEC_WORD}", low):
         if _SEARCH_SPEC_RE.search(t) or _SPEC_LIST_RE.search(t):
             m = re.search(rf"{_SPEC_WORD}\w*\s*[:№]?\s*(.+)", t, re.I)
+            rest = (m.group(1) or "").strip() if m else ""
+            if rest and re.fullmatch(_BARE_CODE_PAT, rest, re.I):
+                # «список спецификаций РК546Н-100М» — это запрос конкретной
+                return {"intent": "spec_show", "params": {
+                    "spc": code_val or rest, "pdf": bool(_PDF_KW_RE.search(low))}}
             search = ""
-            if m and not SPEC_CODE_RE.search(m.group(1) or ""):
-                search = (m.group(1) or "").strip()
+            if rest and not SPEC_CODE_RE.search(rest):
+                search = rest
             if search.lower() in ("список", "pdf", "пдф"):
                 search = ""
             return {"intent": "spec_list", "params": {"search": search}}
@@ -196,19 +205,18 @@ def parse(text: str) -> Optional[dict]:
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
         return {"intent": "spec_list", "params": {"search": ""}}
 
-    # код спецификации без ключевого слова («рк507-98.415м-220»);
-    # также вставленная из списка строка «• РК450-10М-145-5 — РК450»
-    _bare_pat = SPEC_CODE_RE.pattern.replace(
-        r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
-        r"(?![A-Za-zА-Яа-я0-9])", "")
-    if code_val and re.fullmatch(_bare_pat, t.strip(), re.I):
+    if code_val and re.fullmatch(_BARE_CODE_PAT, t.strip(), re.I):
         return {"intent": "spec_show", "params": {
             "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
     if code_val:
         bare = _bare_spec_query(t)
-        if bare != t.strip() and re.fullmatch(_bare_pat, bare, re.I):
+        if bare != t.strip() and re.fullmatch(_BARE_CODE_PAT, bare, re.I):
             return {"intent": "spec_show", "params": {
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+
+    # модель без частоты («РК450», «РК546Н») — список спецификаций типа
+    if re.fullmatch(SPEC_MODEL_RE.pattern, t.strip(), re.I):
+        return {"intent": "spec_list", "params": {"search": t.strip()}}
 
     # --- протоколы --------------------------------------------------------
     if _PROTOCOL_KW_RE.search(low):
