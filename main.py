@@ -70,6 +70,21 @@ def run() -> None:
     log.info("Бот запущен: %s (polling каждые %s c)", SETTINGS.rc_url,
              SETTINGS.poll_interval)
 
+    # сообщение о готовности в подключённый канал
+    if SETTINGS.startup_channel:
+        try:
+            client.send_to_channel(SETTINGS.startup_channel,
+                                   "✅ RocketBot запущен и готов к работе.\n"
+                                   "Личный чат: просто пишите команду. "
+                                   "В канале: @MeasureBot <команда> "
+                                   "или начните сообщение со слова "
+                                   "«спецификация» / «протокол» / «интервал».")
+            log.info("Сообщение о готовности отправлено в #%s",
+                     SETTINGS.startup_channel)
+        except RocketChatError as e:
+            log.error("Не удалось отправить сообщение о готовности в #%s: %s",
+                      SETTINGS.startup_channel, e)
+
     backoff = SETTINGS.poll_interval
     try:
         while True:

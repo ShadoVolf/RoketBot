@@ -145,6 +145,16 @@ def _extract_interval_target(text: str) -> Optional[str]:
     return None
 
 
+_COMMAND_START_RE = re.compile(
+    r"^\s*(?:@?\S+\s+)?(?:спецификац|спек|spc|spec|протокол|интервал|профил"
+    r"|help|помощь|команды|/\w+)", re.I)
+
+
+def looks_like_command(text: str) -> bool:
+    """Начинается ли сообщение с ключевого слова команды (для каналов)."""
+    return bool(_COMMAND_START_RE.match(text or ""))
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None

@@ -54,6 +54,8 @@ class Settings:
     rc_ca_bundle: str = _get("RC_CA_BUNDLE")
     rc_verify_ssl: bool = _get("RC_VERIFY_SSL", "true").lower() not in (
         "0", "false", "no", "off")
+    # Канал, куда бот пишет о готовности при старте (пусто = не писать)
+    startup_channel: str = _get("RC_STARTUP_CHANNEL", "PKRF_Data")
 
     # --- БД (MySQL, как в DashBoard_New) ------------------------------------
     db_url: str = _get(
