@@ -452,7 +452,7 @@ def protocol_pdf(data: dict, out_path: str) -> str:
 # ---------------------------------------------------------------------------
 # PDF: график ТЧХ (аналог ResonatorGraph в DashBoard_New)
 # ---------------------------------------------------------------------------
-def _tchx_chart_png(data: dict) -> str:
+def tchx_chart_png(data: dict) -> str:
     """Серии ТЧХ -> PNG (matplotlib Agg)."""
     import matplotlib
     matplotlib.use("Agg")
@@ -498,7 +498,7 @@ def tchx_pdf(data: dict, out_path: str) -> str:
         alignment=1)
     story = [Paragraph(data.get("title") or "ТЧХ", title_style)]
     try:
-        png = _tchx_chart_png(data)
+        png = tchx_chart_png(data)
         img_h = doc.height - 32 * mm
         img_w = min(doc.width, img_h * 11.0 / 7.0)
         img = Image(png, width=img_w, height=img_h)
