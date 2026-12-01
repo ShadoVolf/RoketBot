@@ -12,6 +12,7 @@ Assistant (DashBoard_New), адаптированный под интенты Ro
 """
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import re
@@ -70,18 +71,25 @@ INTENTS: dict[str, dict] = {
                    "measure_id": "int"},
     },
     "stat": {
-        "desc": ("расчёт статистики измерений (N, мин/макс, среднее, медиана, "
-                 "СтОткл, выбросы IQR, брак по нормам) по МСК или номерам"),
+        "desc": ("расчёт статистики измерений ПСИ (N, мин/макс, среднее, "
+                 "медиана, СтОткл, выбросы IQR, брак по нормам) по МСК, "
+                 "номерам, спецификации или типу резонаторов, за период"),
         "params": {"msk": "str", "numbers": "list[str]",
                    "measure_id": "int",
                    "spc": "str (спецификация — агрегат по всем её МСК)",
-                   "field": "str (параметр: Fr, Fs, FL, R, C0, C1, L1, Q — "
-                            "или имя параметра спецификации)"},
+                   "rtype": "str (тип резонаторов, например РК450)",
+                   "fields": "list[str] (параметры: Fr, Fs, FL, R, C0, C1, "
+                             "L1, Q — или имена параметров спецификации; "
+                             "если не задано, считаются Fr и R)",
+                   "field": "str (одиночный параметр, как fields из 1 шт.)",
+                   "date_from": "str ISO YYYY-MM-DD (начало периода)",
+                   "date_to": "str ISO YYYY-MM-DD (конец периода)",
+                   "pdf": "bool (нужен PDF-отчёт)"},
     },
 }
 
 _INTENT_KEYS = frozenset(INTENTS)
-_PARAM_LIST_KEYS = frozenset({"numbers"})
+_PARAM_LIST_KEYS = frozenset({"numbers", "fields"})
 
 _SYSTEM_PROMPT = """Ты — парсер команд ассистента по измерениям кварцевых резонаторов.
 Преобразуй запрос пользователя в одну команду строго в формате JSON:
@@ -94,11 +102,14 @@ _SYSTEM_PROMPT = """Ты — парсер команд ассистента по
   * Коды спецификаций сохраняй как есть («РК507-98,415М-220» -> spc="РК507-98,415М-220").
   * Тип измерения: «ПСИ» или «ОТК» (psi_type). Если не сказано — не указывай.
   * Параметр статистики: Fr, Fs, FL, R, C0, C1, L1, Q или имя параметра спецификации.
+  * Период («за 2024», «за январь 2025», «за 01.01.2024-30.06.2024», «за последние 30 дней») -> date_from/date_to в формате YYYY-MM-DD; date_to — включительно.
+  * Тип резонаторов («тип РК450», «по РК450») -> rtype="РК450".
   * Если запрос не относится ни к одному интенту — ответь {{"intent": "unknown", "params": {{}}}}.
 Примеры:
   «нормы на РК507-98,415М-220» -> {{"intent": "spec_show", "params": {{"spc": "РК507-98,415М-220"}}}}
   «протокол по мск 456 для JN4450-JN4451» -> {{"intent": "protocol_search", "params": {{"msk": "456", "numbers": ["JN4450", "JN4451"]}}}}
-  «какая статистика по FL на мск 456» -> {{"intent": "stat", "params": {{"msk": "456", "field": "FL"}}}}
+  «какая статистика по FL на мск 456» -> {{"intent": "stat", "params": {{"msk": "456", "fields": ["FL"]}}}}
+  «статистика по типу РК450 за 2024 год в pdf» -> {{"intent": "stat", "params": {{"rtype": "РК450", "date_from": "2024-01-01", "date_to": "2024-12-31", "pdf": true}}}}
   «привет» -> {{"intent": "unknown", "params": {{}}}}"""
 
 
@@ -109,6 +120,45 @@ def _build_system_prompt() -> str:
         lines.append(f"  * {name} — {spec['desc']}"
                      + (f" (параметры: {params})" if params else ""))
     return _SYSTEM_PROMPT.format(intents="\n".join(lines))
+
+
+_FIELD_ALIAS = {"F": "Fr", "FR": "Fr", "R": "R"}
+
+
+def _split_fields(val) -> list[str]:
+    """«F/R», «Fr и R», ["Fr", "R"] -> ["Fr", "R"] (алиасы F->Fr)."""
+    items: list[str] = []
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            items.extend(re.split(r"[/,;]|\s+и\s+", str(item)))
+    else:
+        items.extend(re.split(r"[/,;]|\s+и\s+", str(val)))
+    out: list[str] = []
+    for it in items:
+        f = it.strip().upper()
+        if not f:
+            continue
+        f = _FIELD_ALIAS.get(f, f)
+        if f not in out:
+            out.append(f)
+    return out
+
+
+def _parse_iso_date(val) -> Optional[datetime.date]:
+    s = str(val).strip().replace("/", ".")
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})", s)
+    if m:
+        d, mo, y = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if y < 100:
+            y += 2000
+        try:
+            return datetime.date(y, mo, d)
+        except ValueError:
+            return None
+    try:
+        return datetime.date.fromisoformat(s)
+    except ValueError:
+        return None
 
 
 def _extract_json(text: str) -> Optional[dict]:
@@ -155,6 +205,18 @@ def _coerce_params(intent: str, params) -> dict:
                 out[key] = int(float(str(val).replace(",", ".")))
             except (TypeError, ValueError):
                 continue
+        elif key == "fields":
+            fl = _split_fields(val)
+            if fl:
+                out[key] = fl
+        elif key in ("date_from", "date_to"):
+            d = _parse_iso_date(val)
+            if d is None:
+                continue
+            # в compute_stats дата_to — исключающая граница; LLM отдаёт включительно
+            if key == "date_to":
+                d += datetime.timedelta(days=1)
+            out[key] = d.isoformat()
         elif key == "pdf":
             out[key] = str(val).strip().lower() in ("1", "true", "yes", "да")
         else:

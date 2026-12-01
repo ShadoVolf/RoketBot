@@ -37,8 +37,10 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
   • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
-  • `статистика мск 456 [FL]` — статистика измерений (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам)
+  • `статистика мск 456 [FL]` — статистика измерений ПСИ (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам); без параметра — F/R; + график плотности распределения
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
+  • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
+  • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -238,13 +240,20 @@ class CommandHandler:
     def _do_help(self, room_id: str, params: dict) -> None:
         self.client.send_message(room_id, HELP_TEXT)
 
+    # сколько графиков плотности отправляем в чат за один запрос
+    _STAT_MAX_PLOTS = 4
+
     def _do_stat(self, room_id: str, params: dict) -> None:
         res = stats_service.compute_stats(
             msk=params.get("msk"),
             numbers=params.get("numbers"),
             measure_id=params.get("measure_id"),
             field=params.get("field"),
-            spc=params.get("spc"))
+            fields=params.get("fields"),
+            spc=params.get("spc"),
+            rtype=params.get("rtype"),
+            date_from=params.get("date_from"),
+            date_to=params.get("date_to"))
         if res.get("choose_measures"):
             measures = res["choose_measures"]
             lines = [f"МСК {res.get('msk') or '—'}: замеров "
@@ -264,7 +273,60 @@ class CommandHandler:
         if res.get("error"):
             self.client.send_long(room_id, self._error_text(res))
             return
-        self.client.send_long(room_id, stats_service.format_stats_message(res))
+        msg = stats_service.format_stats_message(res)
+        if params.get("pdf"):
+            key = (params.get("rtype") or params.get("msk")
+                   or params.get("spc") or "stat")
+            try:
+                path = pdf_render.stats_pdf(
+                    res, pdf_render.make_filename("stats", key))
+            except Exception as e:                      # noqa: BLE001
+                log.exception("PDF статистики")
+                self.client.send_long(
+                    room_id,
+                    f"[ERR] Не удалось сформировать PDF: {e}\n\n{msg}")
+                return
+            self.client.send_long(room_id, msg)
+            self._send_file(room_id, path, message="Статистика измерений (PDF)")
+            return
+        self.client.send_long(room_id, msg)
+        self._send_density(room_id, res)
+
+    def _send_density(self, room_id: str, res: dict) -> None:
+        """Графики плотности распределения по рассчитанным параметрам."""
+        sent = 0
+        for sec in res.get("sections") or []:
+            for param in sec.get("order") or []:
+                if sent >= self._STAT_MAX_PLOTS:
+                    return
+                s = sec["stats"][param]
+                if len(s.get("values") or []) < 5:
+                    continue
+                try:
+                    png = pdf_render.density_chart_png({
+                        "values": s["values"],
+                        "title": (f"Плотность распределения — {param}"
+                                  + (f", {sec['spc']}" if sec.get("spc") else "")),
+                        "xlabel": param,
+                        "norm_min": s.get("norm_min"),
+                        "norm_max": s.get("norm_max"),
+                    })
+                except Exception as e:                  # noqa: BLE001
+                    log.warning("Плотность %s (%s): %s", param,
+                                sec.get("spc"), e)
+                    if sent == 0:
+                        self.client.send_message(
+                            room_id,
+                            f"[ERR] Не удалось построить график плотности: {e}\n"
+                            "Установите matplotlib и numpy: "
+                            "pip install matplotlib numpy")
+                    return
+                self.client.upload_file(
+                    room_id, png,
+                    message=(f"Плотность распределения {param}"
+                             + (f" — {sec['spc']}" if sec.get("spc") else "")
+                             + f", N={s['n']}"))
+                sent += 1
 
     def _do_spec_list(self, room_id: str, params: dict) -> None:
         res = spec_service.list_specs(params.get("search") or "")

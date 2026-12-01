@@ -13,12 +13,15 @@
   * «протокол pdf ID 42»                        — PDF сохранённого протокола
   * «тчх <номер>» / «график JN4450» / «замеры JN4450» — замеры резонатора + график ТЧХ
   * «статистика мск 456 [FL]» / «статистика JN4450-JN4460» — статистика измерений
+  * «статистика тип РК450 за 2024 [F/R]» — статистика по типу резонаторов за период
+  * «статистика pdf мск 456» — статистика + PDF-отчёт в чат
   * «help» / «помощь»
 
 Возвращает {'intent': str, 'params': dict} или None.
 """
 from __future__ import annotations
 
+import datetime
 import re
 from typing import Optional
 
@@ -42,7 +45,28 @@ _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
 _TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
 _STAT_KW_RE = re.compile(
     r"\b(?:статистик\w*|стат|stats?|statistics)\b", re.I)
-_STAT_FIELD_RE = re.compile(r"\b(fr|fs|fl|c0|c1|l1|q)\b", re.I)
+_STAT_FIELD_RE = re.compile(r"\b(fr|fs|fl|c0|c1|l1|q|f|r)\b", re.I)
+_STAT_FIELD_ALIAS = {"F": "Fr", "FR": "Fr", "R": "R"}
+_STAT_TYPE_RE = re.compile(
+    r"\b(?:тип\w*|type)\s*[:№]?\s*([A-Za-zА-Яа-я][\w\-.]{1,20})", re.I)
+_STAT_PERIOD_RE = re.compile(r"\bза\s+(.+)$", re.I)
+_MONTH_NUM = {
+    "янв": 1, "январ": 1, "фев": 2, "феврал": 2, "мар": 3, "март": 3,
+    "апр": 4, "апрел": 4, "ма\u0439": 5, "мая": 5, "мае": 5, "июн": 6,
+    "июл": 7, "авг": 8, "август": 8, "сен": 9, "сент": 9,
+    "окт": 10, "октяб": 10, "ноя": 11, "нояб": 11, "дек": 12, "дека": 12,
+}
+_STAT_REL_RE = re.compile(
+    r"(?:последн\w*\s*)?(\d{1,4})?\s*"
+    r"(дн\w*|недел\w*|месяц\w*|год\w*|лет|квартал\w*)", re.I)
+_STAT_DATE_TOK = (
+    r"\d{1,2}[.\-/]\d{1,2}[.\-/]\d{2,4}"
+    r"|\d{1,2}[.\-/]\d{4}"
+    r"|\d{4}[.\-/]\d{1,2}(?:[.\-/]\d{1,2})?"
+    r"|\d{4}\b")
+_STAT_RANGE_RE = re.compile(
+    rf"({_STAT_DATE_TOK})\s*(?:[-\u2013\u2014]|\.\.+|по)\s*({_STAT_DATE_TOK})", re.I)
+_STAT_DATE_RE = re.compile(_STAT_DATE_TOK, re.I)
 _INTERVAL_KW_RE = re.compile(r"интервал", re.I)
 _PROFILE_KW_RE = re.compile(r"профил", re.I)
 _MSK_RE = re.compile(r"\b(?:мск|msk)\s*[:№]?\s*([A-Za-zА-Яа-я0-9][\w\-.]*)", re.I)
@@ -127,6 +151,118 @@ def _strip_msk_and_protocol(text: str) -> str:
     return t
 
 
+def _parse_date_token(tok: str):
+    """Токен даты -> (начало, конец_исключ). Грануляция: год/месяц/день."""
+    tok = tok.strip().replace("-", ".").replace("/", ".")
+    parts = [p for p in tok.split(".") if p]
+    try:
+        if len(parts) == 3:
+            d = int(parts[0]); mo = int(parts[1]); y = int(parts[2])
+            if y < 100:
+                y += 2000
+            start = datetime.date(y, mo, d)
+            return start, start + datetime.timedelta(days=1)
+        if len(parts) == 2:
+            if len(parts[0]) == 4:                      # 2024-06
+                y, mo = int(parts[0]), int(parts[1])
+            else:                                       # 06.2024
+                mo, y = int(parts[0]), int(parts[1])
+            start = datetime.date(y, mo, 1)
+            return start, _month_end(y, mo)
+        if len(parts) == 1 and len(parts[0]) == 4:      # 2024
+            y = int(parts[0])
+            return datetime.date(y, 1, 1), datetime.date(y + 1, 1, 1)
+    except ValueError:
+        return None
+    return None
+
+
+def _month_end(y: int, mo: int):
+    if mo == 12:
+        return datetime.date(y + 1, 1, 1)
+    return datetime.date(y, mo + 1, 1)
+
+
+def _extract_period(text: str) -> tuple[Optional[dict], str]:
+    """Период после «за …»: -> ({'date_from','date_to','text'}, остаток текста)."""
+    m = _STAT_PERIOD_RE.search(text)
+    if not m:
+        return None, text
+    head = text[:m.start()]
+    rest = m.group(1).strip()
+    low = rest.lower()
+
+    def done(span_lo: int, span_hi: int, pdict: dict) -> tuple[dict, str]:
+        return pdict, head + " " + rest[span_hi:]
+
+    rm = _STAT_REL_RE.search(low)
+    if rm and not _STAT_DATE_RE.search(low):
+        n = int(rm.group(1) or 1)
+        unit = rm.group(2)
+        if unit.startswith("дн"):
+            delta = datetime.timedelta(days=n)
+        elif unit.startswith("недел"):
+            delta = datetime.timedelta(weeks=n)
+        elif unit.startswith("месяц"):
+            delta = datetime.timedelta(days=30 * n)
+        elif unit.startswith("квартал"):
+            delta = datetime.timedelta(days=91 * n)
+        else:                                       # год / лет
+            delta = datetime.timedelta(days=365 * n)
+        today = datetime.date.today()
+        return done(rm.start(), rm.end(),
+                    {"date_from": (today - delta).isoformat(),
+                     "date_to": None, "text": rm.group(0).strip()})
+
+    mm = re.match(r"(?:с\s+)?([а-яё]+)\s*(\d{4})?", low)
+    if mm:
+        for key, num in _MONTH_NUM.items():
+            if mm.group(1).startswith(key):
+                y = int(mm.group(2)) if mm.group(2) else datetime.date.today().year
+                start = datetime.date(y, num, 1)
+                return done(0, mm.end(),
+                            {"date_from": start.isoformat(),
+                             "date_to": _month_end(y, num).isoformat(),
+                             "text": mm.group(0).strip()})
+
+    rng = _STAT_RANGE_RE.search(rest)
+    if rng:
+        a = _parse_date_token(rng.group(1))
+        b = _parse_date_token(rng.group(2))
+        if a and b:
+            return done(rng.start(), rng.end(),
+                        {"date_from": a[0].isoformat(),
+                         "date_to": b[1].isoformat(),
+                         "text": rng.group(0).strip()})
+    dm = _STAT_DATE_RE.search(rest)
+    if dm:
+        span = _parse_date_token(dm.group(0))
+        if span:
+            return done(dm.start(), dm.end(),
+                        {"date_from": span[0].isoformat(),
+                         "date_to": span[1].isoformat(),
+                         "text": dm.group(0).strip()})
+    return None, text
+
+
+def _extract_stat_type(text: str) -> tuple[Optional[str], str]:
+    """Тип резонаторов («тип РК450» или голый токен-модель) -> (тип, остаток)."""
+    m = _STAT_TYPE_RE.search(text)
+    if m:
+        return m.group(1).strip(".,;:"), \
+            (text[:m.start()] + " " + text[m.end():])
+    t_no_msk = _MSK_RE.sub(" ", text)
+    code_spans = [c.span() for c in SPEC_CODE_RE.finditer(t_no_msk)]
+    for tm in re.finditer(r"[A-Za-zА-Яа-я]{1,4}\d{2,4}[A-Za-zА-Яа-я]{0,2}", t_no_msk):
+        if any(a <= tm.start() and tm.end() <= b for a, b in code_spans):
+            continue
+        tok = tm.group(0)
+        if sum(ch.isdigit() for ch in tok) > 3:
+            continue                        # JN4450 и т.п. — номера, не тип
+        return tok, (text.replace(tok, " ", 1))
+    return None, text
+
+
 _INTERVAL_LIST_RE = re.compile(
     r"(?:список|покажи|показать|какие)\s+.*(?:интервал|профил)"
     r"|(?:интервал|профил)\w*\s+список", re.I)
@@ -177,20 +313,34 @@ def parse(text: str) -> Optional[dict]:
 
     # --- статистика измерений --------------------------------------------
     if _STAT_KW_RE.search(low):
-        msk = _extract_msk(t)
-        pid = _extract_protocol_id(t)
-        mid = _ANY_ID_RE.search(t)
-        numbers = _extract_numbers(_strip_msk_and_protocol(t), pid)
-        if msk is None:
+        period, t2 = _extract_period(t)
+        rtype, t2 = _extract_stat_type(t2)
+        msk = _extract_msk(t2)
+        pid = _extract_protocol_id(t2)
+        mid = _ANY_ID_RE.search(t2)
+        numbers = _extract_numbers(_strip_msk_and_protocol(t2), pid)
+        if msk is None and rtype is None:
             # «статистика по спецификации РК507-…» — агрегат по всем МСК
             numbers = [n for n in (numbers or []) if not n.isdigit()] or None
-        fm = _STAT_FIELD_RE.search(low)
+        fields = []
+        for fm in _STAT_FIELD_RE.finditer(t2):
+            f = fm.group(1).upper()
+            f = _STAT_FIELD_ALIAS.get(f, f)
+            if f not in fields:
+                fields.append(f)
         return {"intent": "stat", "params": {
             "msk": msk,
-            "spc": code_val if msk is None else None,
+            "spc": code_val if msk is None and rtype is None
+                   and not numbers else None,
             "numbers": numbers or None,
             "measure_id": int(mid.group(1)) if mid else None,
-            "field": fm.group(1).upper() if fm else None}}
+            "fields": fields or None,
+            "field": fields[0] if len(fields) == 1 else None,
+            "rtype": rtype,
+            "date_from": (period or {}).get("date_from"),
+            "date_to": (period or {}).get("date_to"),
+            "period_text": (period or {}).get("text"),
+            "pdf": bool(_PDF_KW_RE.search(low))}}
 
     # --- температурные интервалы / профили --------------------------------
     if _INTERVAL_KW_RE.search(low) or _PROFILE_KW_RE.search(low):
