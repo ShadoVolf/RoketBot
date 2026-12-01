@@ -1,10 +1,10 @@
 """
-ТЧХ-график по замерам одного резонатора (аналог ResonatorGraph в DashBoard_New).
+Графики по замерам одного резонатора (аналог ResonatorGraph в DashBoard_New):
+ТЧХ (F со сдвигом к T_ref) и R — сопротивление (без сдвига, Ом).
 
-Данные — psidatatemp (Temp по X, F по Y со сдвигом к T_ref, как
-GraphController._prepare_xy), аппроксимация — полином степени `polinom`
-из specification (poly_fit/poly_val), T_ref — Tnastr (по умолчанию 25),
-границы [A, B] — фактический диапазон температур замера.
+Данные — psidatatemp (Temp по X, параметр по Y), аппроксимация — полином
+степени `polinom` из specification (poly_fit/poly_val), T_ref — Tnastr
+(по умолчанию 25), границы [A, B] — фактический диапазон температур замера.
 """
 from __future__ import annotations
 
@@ -77,11 +77,35 @@ def _poly_val(coeffs, xs):
     return np.polyval(coeffs, np.asarray(xs, dtype=float))
 
 
+# Метаданные параметров графика — как ResonatorGraph.constants.PARAMETERS:
+# F/FL отображаются со сдвигом к T_ref, остальные — в абсолютных значениях.
+_PARAM_META = {
+    "F": {"name": "ТЧХ", "caption": "ТЧХ",
+          "ylabel": "F (без нагрузки), ppm", "shift": True},
+    "R": {"name": "R (сопротивление)", "caption": "R",
+          "ylabel": "R, Ом", "shift": False},
+}
+
+
 def build_tchx(measure_id: int, numbers: Optional[list[str]] = None) -> dict:
     """
-    Серии ТЧХ для всех замеров номера: точки + аппроксимация,
+    Серии ТЧХ (F) для всех замеров номера: точки + аппроксимация,
     как GraphController.build_points/build_approximation.
     """
+    return _build_graph(measure_id, numbers, "F")
+
+
+def build_r(measure_id: int, numbers: Optional[list[str]] = None) -> dict:
+    """
+    Серии R (сопротивление, Ом) — как ResonatorGraph для параметра R:
+    без сдвига к T_ref.
+    """
+    return _build_graph(measure_id, numbers, "R")
+
+
+def _build_graph(measure_id: int, numbers: Optional[list[str]],
+                 param: str = "F") -> dict:
+    meta = _PARAM_META.get(param) or _PARAM_META["F"]
     import protocol_service
 
     temps = protocol_service.load_temperatures(measure_id, numbers)
@@ -122,15 +146,18 @@ def build_tchx(measure_id: int, numbers: Optional[list[str]] = None) -> dict:
         pairs = []
         for p in points:
             t = _to_float(p.get("Temp"))
-            f = _to_float(p.get("F"))
-            if t is None or f is None:
+            v = _to_float(p.get(param))
+            if t is None or v is None:
                 continue
-            pairs.append((t, f))
+            pairs.append((t, v))
         if not pairs:
             continue
-        ref_val = min(pairs, key=lambda pf: abs(pf[0] - t_ref))[1]
         xs = [p[0] for p in pairs]
-        ys = [p[1] - ref_val for p in pairs]
+        if meta["shift"]:
+            ref_val = min(pairs, key=lambda pf: abs(pf[0] - t_ref))[1]
+            ys = [v - ref_val for _, v in pairs]
+        else:
+            ys = [v for _, v in pairs]
         if len(xs) < 2:
             all_bad += 1
             continue
@@ -153,22 +180,29 @@ def build_tchx(measure_id: int, numbers: Optional[list[str]] = None) -> dict:
         used += 1
 
     if not series:
-        return {"error": "Нет корректных точек ТЧХ (Temp/F) для замера "
+        return {"error": f"Нет корректных точек (Temp/{param}) для замера "
                          f"{measure_id}"}
     if all_bad:
-        log.info("ТЧХ замер %s: пропущено номеров без точек: %d",
-                 measure_id, all_bad)
+        log.info("%s замер %s: пропущено номеров без точек: %d",
+                 meta["caption"], measure_id, all_bad)
 
     nums = sorted(by_number)
-    title = (f"ТЧХ {' | '.join('N' + n for n in nums[:5])}"
+    title = (f"{meta['name']} {' | '.join('N' + n for n in nums[:5])}"
              + ("…" if len(nums) > 5 else "")
              + f"   ID замера {measure_id}")
     if msk:
         title += f"   МСК {msk}"
+
+    measured: dict = {}
+    try:
+        measured = protocol_service.measured_values(measure_id, numbers)
+    except Exception as e:
+        log.warning("measured_values (замер %s): %s", measure_id, e)
+
     return {
         "title": title,
         "xlabel": "T, °C",
-        "ylabel": "F (без нагрузки), ppm",
+        "ylabel": meta["ylabel"],
         "series": series,
         "spc": spc,
         "msk": msk,
@@ -176,7 +210,8 @@ def build_tchx(measure_id: int, numbers: Optional[list[str]] = None) -> dict:
         "numbers": nums,
         "t_ref": t_ref,
         "degree": degree,
-        "caption": (f"ТЧХ: замер {measure_id}"
+        "measured": measured,
+        "caption": (f"{meta['caption']}: замер {measure_id}"
                     + (f", МСК {msk}" if msk else "")
                     + f", номер(а): {', '.join(nums[:8])}"
                     + ("…" if len(nums) > 8 else "")),

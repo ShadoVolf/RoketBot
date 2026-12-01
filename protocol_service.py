@@ -189,6 +189,70 @@ def load_temperatures(measure_id: int, numbers: Optional[list[str]] = None,
     return rows
 
 
+def load_measure_rows(measure_id: int, numbers: Optional[list[str]] = None,
+                      limit: int = 200) -> list[dict]:
+    """
+    Строки psidata замера — для столбца измеренных значений в спецификации.
+    """
+    try:
+        cond = ["COALESCE(`Measure_ID`, 0) = :m"]
+        params: dict = {"m": int(measure_id), "limit": limit}
+        if numbers:
+            nums = [str(n).strip().upper() for n in numbers if str(n).strip()]
+            ph = ", ".join(f":n{i}" for i in range(len(nums)))
+            cond.append(f"UPPER(TRIM(`N`)) IN ({ph})")
+            for i, n in enumerate(nums):
+                params[f"n{i}"] = n
+        return db.fetchall(
+            f"SELECT * FROM `{SETTINGS.psidata_table}`"
+            f" WHERE {' AND '.join(cond)} ORDER BY `N` LIMIT :limit",
+            params)
+    except Exception as e:
+        log.warning("psidata (замер %s): %s", measure_id, e)
+        return []
+
+
+def measured_values(measure_id: int,
+                    numbers: Optional[list[str]] = None) -> dict:
+    """
+    Измеренные значения psidata по параметрам спецификации:
+    {параметр: {номер резонатора: значение}} — те же колонки, что в протоколе.
+    """
+    rows = load_measure_rows(measure_id, numbers)
+    if not rows:
+        return {}
+    try:
+        spec_row = load_spec_row(str(rows[0].get("Spc") or ""))
+        spc_map = build_archive_spc_map(spec_row)
+        field_map = {
+            str(r["Parameter"]): str(r["Field"])
+            for r in db.fetchall(
+                f"SELECT `Parameter`, `Field` FROM `{SETTINGS.psidata_map_table}`")
+            if r.get("Parameter") and r.get("Field")
+        }
+    except Exception as e:
+        log.warning("measured_values (замер %s): %s", measure_id, e)
+        return {}
+    columns = list(rows[0].keys())
+    out: dict[str, dict] = {}
+    for item in spc_map:
+        param = item["Parameter"]
+        col = resolve_param_column(columns, field_map, param, item)
+        if col is None:
+            continue
+        vals: dict[str, object] = {}
+        for r in rows:
+            n = str(r.get("N") or "").strip()
+            if not n:
+                continue
+            v = _cell_value(r, param, col)
+            if v is not None:
+                vals[n] = v
+        if vals:
+            out[param] = vals
+    return out
+
+
 def measure_summary(msk: str, measure_id: Optional[int] = None) -> dict:
     """Реквизиты замера: МСК, спецификация, дата, статусы, номера."""
     try:

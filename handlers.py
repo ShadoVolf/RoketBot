@@ -33,7 +33,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
-  • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация + график ТЧХ прямо в чат
+  • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -313,7 +313,7 @@ class CommandHandler:
         self._send_file(room_id, path, message=caption)
 
     # замеров на один номер может быть несколько — выдаём последовательно,
-    # без файла-PDF: спецификация + график ТЧХ картинкой прямо в чат
+    # без файла-PDF: спецификация с измерениями + графики ТЧХ и R картинками
     _TCHX_MAX_MEASURES = 10
 
     def _do_tchx(self, room_id: str, params: dict) -> None:
@@ -354,29 +354,40 @@ class CommandHandler:
         if data.get("error"):
             self.client.send_long(room_id, self._error_text(data))
             return
-        spec_text = self._tchx_spec_text(data.get("spc"))
+        spec_text = self._tchx_spec_text(data.get("spc"), data.get("measured"))
         if spec_text:
             self.client.send_long(room_id, spec_text)
+        self._send_chart(room_id, data, "ТЧХ")
+        rdata = graph_service.build_r(measure_id, numbers)
+        if rdata.get("error"):
+            log.info("График R (замер %s): %s", measure_id, rdata.get("error"))
+            self.client.send_message(
+                room_id,
+                f"График R: нет точек сопротивления для замера {measure_id}.")
+            return
+        self._send_chart(room_id, rdata, "R")
+
+    def _send_chart(self, room_id: str, data: dict, label: str) -> None:
         try:
             png = pdf_render.tchx_chart_png(data)
         except Exception as e:                      # noqa: BLE001
-            log.exception("Не удалось отрисовать график ТЧХ")
+            log.exception("Не удалось отрисовать график %s", label)
             self.client.send_message(
                 room_id,
-                f"[ERR] Не удалось отрисовать график ТЧХ: {e}\n"
+                f"[ERR] Не удалось отрисовать график {label}: {e}\n"
                 "Установите matplotlib: pip install matplotlib")
             return
         self.client.upload_file(
-            room_id, png, message=data.get("caption") or "ТЧХ")
+            room_id, png, message=data.get("caption") or label)
 
     @staticmethod
-    def _tchx_spec_text(spc) -> Optional[str]:
+    def _tchx_spec_text(spc, measured=None) -> Optional[str]:
         if not spc:
             return None
         spec = spec_service.get_spec(str(spc))
         if spec.get("error"):
             return None
-        return spec_service.format_spec_message(spec)
+        return spec_service.format_spec_message(spec, measured=measured)
 
     # ---------------------------------------------------------------- misc
     def _send_file(self, room_id: str, path: str, message: str = "") -> None:

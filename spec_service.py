@@ -20,6 +20,7 @@ from spec_resolver import resolve_spec_name
 log = logging.getLogger(__name__)
 
 _EXCLUDED_PARAMS = ("Rsp0", "Rsp1", "Rsp2")   # как в SpecEditor
+_MAX_MEASURED_NUMS = 6   # столбцов измерений в таблице спецификации
 
 
 # ---------------------------------------------------------------------------
@@ -234,20 +235,39 @@ def _aligned_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
-def format_norms_table(spec: dict, max_rows: Optional[int] = None) -> str:
+def _measured_numbers(measured: Optional[dict]) -> list[str]:
+    """Номера резонаторов из словаря измерений {param: {номер: значение}}."""
+    if not measured:
+        return []
+    seen: set[str] = set()
+    for vals in measured.values():
+        for n in vals:
+            seen.add(str(n))
+    return sorted(seen)
+
+
+def format_norms_table(spec: dict, max_rows: Optional[int] = None,
+                       measured: Optional[dict] = None) -> str:
+    numbers = _measured_numbers(measured)[:_MAX_MEASURED_NUMS]
+    headers = ["Параметр", "Описание", "Min", "Max"] \
+        + [f"N{n}" for n in numbers]
     rows = []
     for n in spec["norms"][: (max_rows or len(spec["norms"]))]:
         label = n["note_mini"] or n["note"] or n["parameter"]
-        rows.append([
+        row = [
             n["parameter"],
             (label[:38] + "…") if len(label) > 39 else label,
             _fmt_value(n["min"], n["round"]),
             _fmt_value(n["max"], n["round"]),
-        ])
-    return _aligned_table(["Параметр", "Описание", "Min", "Max"], rows)
+        ]
+        for num in numbers:
+            v = (measured.get(n["parameter"]) or {}).get(num)
+            row.append(_fmt_value(v, n["round"]))
+        rows.append(row)
+    return _aligned_table(headers, rows)
 
 
-def format_spec_message(spec: dict) -> str:
+def format_spec_message(spec: dict, measured: Optional[dict] = None) -> str:
     head = (
         f"*Спецификация {spec['spc']}*"
         + (f" ({spec['text']})" if spec.get("text") else "")
@@ -256,10 +276,14 @@ def format_spec_message(spec: dict) -> str:
         f" | Профиль: {spec.get('profile') or '—'}"
         f" | Параметров: {spec['count']}"
     )
-    table = format_norms_table(spec, SETTINGS.max_rows_in_chat)
+    table = format_norms_table(spec, SETTINGS.max_rows_in_chat, measured)
     tail = ""
     if spec["count"] > SETTINGS.max_rows_in_chat:
         tail = f"\n… показано {SETTINGS.max_rows_in_chat} из {spec['count']}"
+    nums = _measured_numbers(measured)
+    if len(nums) > _MAX_MEASURED_NUMS:
+        tail += (f"\n… измерения показаны для первых {_MAX_MEASURED_NUMS} "
+                 f"из {len(nums)} номеров")
     return head + "\n```\n" + table + "\n```" + tail
 
 
