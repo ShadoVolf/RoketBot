@@ -199,19 +199,26 @@ def _extract_period(text: str) -> tuple[Optional[dict], str]:
     if rm and not _STAT_DATE_RE.search(low):
         n = int(rm.group(1) or 1)
         unit = rm.group(2)
-        if unit.startswith("дн"):
-            delta = datetime.timedelta(days=n)
-        elif unit.startswith("недел"):
-            delta = datetime.timedelta(weeks=n)
-        elif unit.startswith("месяц"):
-            delta = datetime.timedelta(days=30 * n)
-        elif unit.startswith("квартал"):
-            delta = datetime.timedelta(days=91 * n)
-        else:                                       # год / лет
-            delta = datetime.timedelta(days=365 * n)
         today = datetime.date.today()
+        if unit.startswith("дн"):
+            date_from = today - datetime.timedelta(days=n)
+        elif unit.startswith("недел"):
+            date_from = today - datetime.timedelta(weeks=n)
+        elif unit.startswith("месяц"):
+            # последние N месяцев — с 1-го числа месяца N месяцев назад
+            total = today.year * 12 + (today.month - 1) - n
+            y, m0 = divmod(total, 12)
+            date_from = datetime.date(y, m0 + 1, 1)
+        elif unit.startswith("квартал"):
+            # с начала квартала, отстоящего на N-1 квартал от текущего
+            q_start = (today.month - 1) // 3 * 3 + 1
+            total = today.year * 12 + (q_start - 1) - 3 * (n - 1)
+            y, m0 = divmod(total, 12)
+            date_from = datetime.date(y, m0 + 1, 1)
+        else:                                       # год / лет
+            date_from = datetime.date(today.year - n, 1, 1)
         return done(rm.start(), rm.end(),
-                    {"date_from": (today - delta).isoformat(),
+                    {"date_from": date_from.isoformat(),
                      "date_to": None, "text": rm.group(0).strip()})
 
     mm = re.match(r"(?:с\s+)?([а-яё]+)\s*(\d{4})?", low)

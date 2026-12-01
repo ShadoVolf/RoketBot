@@ -222,6 +222,23 @@ def _load_field_map() -> dict[str, str]:
         return {}
 
 
+# Поле psidata -> возможные имена параметра в спецификации (как
+# spc_parameters_list в Statistik/Data.py DashBoard_New: Fr/Fs/FL -> F,
+# C1 -> Cq, L -> L).
+_FIELD_PARAM_ALIASES = {
+    "fr": {"f"}, "fs": {"f"}, "fl": {"f"},
+    "f": {"fr"},
+    "c1": {"cq"}, "cq": {"c1"},
+    "l1": {"l"}, "l": {"l1"},
+}
+
+
+def _field_variants(field: str) -> set[str]:
+    """Имя поля + алиасы имени параметра спецификации."""
+    n = _norm_name(field)
+    return {n} | _FIELD_PARAM_ALIASES.get(n, set())
+
+
 def _section_stats(rows: list[dict], fields: Optional[list[str]],
                    field_map: dict[str, str]) -> dict:
     """Статистика одной группы строк (одна спецификация)."""
@@ -236,12 +253,13 @@ def _section_stats(rows: list[dict], fields: Optional[list[str]],
 
     want: Optional[set[str]] = None
     if fields:
-        want = {_norm_name(f) for f in fields}
+        want = set().union(*(_field_variants(f) for f in fields))
     else:
         # по умолчанию F/R; если в спецификации таких нет — все параметры
         avail = {_norm_name(i["Parameter"]) for i in spc_map}
-        if avail & {_norm_name(f) for f in DEFAULT_FIELDS}:
-            want = {_norm_name(f) for f in DEFAULT_FIELDS}
+        want = set().union(*(_field_variants(f) for f in DEFAULT_FIELDS))
+        if not (avail & want):
+            want = None
 
     columns = list(first.keys())
     stats: dict[str, dict] = {}
@@ -342,10 +360,13 @@ def compute_stats(msk: Optional[str] = None,
         grouped.setdefault(str(r.get("Spc") or "").strip(), []).append(r)
     sections: list[dict] = []
     errors: list[str] = []
+    hints: list[str] = []
     for spc_raw in list(grouped)[:_MAX_SECTIONS]:
         sec = _section_stats(grouped[spc_raw], want_fields, field_map)
         if sec.get("error"):
             errors.append(sec["error"])
+            if sec.get("hint"):
+                hints.append(sec["hint"])
             continue
         sections.append(sec)
     if len(grouped) > _MAX_SECTIONS:
@@ -353,7 +374,10 @@ def compute_stats(msk: Optional[str] = None,
                       f"{len(grouped)}")
     if not sections:
         if len(errors) == 1:
-            return {"error": errors[0]}
+            out = {"error": errors[0]}
+            if hints:
+                out["hint"] = hints[0]
+            return out
         return {"error": "Не удалось рассчитать статистику",
                 "hint": " | ".join(errors[:3])}
 
