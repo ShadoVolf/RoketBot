@@ -39,7 +39,7 @@ _MSK_RE = re.compile(r"\b(?:мск|msk)\s*[:№]?\s*([A-Za-zА-Яа-я0-9][\w\-.
 _PROTOCOL_ID_RE = re.compile(
     r"(?:протокол\w*[\s№#:]*(?:id\s*)?|id\s*протокол\w*[\s№#:]*)\s*(\d{2,})", re.I)
 _ANY_ID_RE = re.compile(r"\b(?:id|№|no\.?)\s*[:=#]?\s*(\d{2,})", re.I)
-_BARE_DIGITS_RE = re.compile(r"^\s*(\d{3,})\s*$")
+_BARE_DIGITS_RE = re.compile(r"^\s*(\d{2,})\s*$")
 _PSI_RE = re.compile(r"\bпси\b", re.I)
 _OTK_RE = re.compile(r"\bотк\b|предъяв", re.I)
 _NUMBERS_KW_RE = re.compile(

@@ -360,12 +360,18 @@ class RocketChatClient:
         )
 
     def _fetch_history(self, endpoint: str, room_id: str) -> Iterator[dict]:
-        """Выдать новые сообщения комнаты; при первом опросе — только курсор."""
+        """Выдать новые сообщения комнаты; при первом опросе — только курсор.
+
+        Нужен именно `oldest=cursor`: `latest` в Rocket.Chat означает «правая
+        граница окна» и возвращает сообщения СТАРШЕ курсора — из-за этого
+        курсор не двигался вперёд и старая история перечитывалась каждый цикл.
+        `oldest` + `inclusive=false` отдаёт сообщения строго новее курсора.
+        """
         params: dict[str, Any] = {
             "roomId": room_id, "count": HISTORY_PAGE_SIZE, "inclusive": "false"}
         cursor = self._cursors.get(room_id)
         if cursor:
-            params["latest"] = cursor
+            params["oldest"] = cursor
         try:
             data = self._get(endpoint, **params)
         except RocketChatError as e:
