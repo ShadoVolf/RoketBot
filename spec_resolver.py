@@ -21,7 +21,7 @@ _TRANSLIT = str.maketrans({
     "о": "o", "р": "p", "с": "c", "т": "t", "у": "y", "х": "x",
     "ё": "e", "Ё": "E",
 })
-_CANON = str.maketrans({",": ".", "–": "-", "—": "-", "": ""})
+_CANON = str.maketrans({",": ".", "–": "-", "—": "-"})
 
 
 def _clean(s: str) -> str:
