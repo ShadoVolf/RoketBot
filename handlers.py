@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections import deque
 
@@ -10,7 +11,7 @@ import pdf_render
 import protocol_service
 import spec_service
 from chat_parser import parse
-from rc_client import Incoming, RocketChatClient
+from rc_client import Incoming, RocketChatClient, RocketChatError
 
 log = logging.getLogger(__name__)
 
@@ -71,7 +72,13 @@ class CommandHandler:
         text = self._strip_mention(inc.text)
         log.info("Разбор запроса от @%s в %s: %r",
                  inc.username, inc.room_name or inc.room_type, text)
-        if self._consume_pending(inc.room_id, text):
+        try:
+            if self._consume_pending(inc.room_id, text):
+                return
+        except Exception as e:                       # noqa: BLE001
+            log.exception("Ошибка обработки выбора (id=%s)", inc.msg_id)
+            self.client.send_message(
+                inc.room_id, f"[ERR] {type(e).__name__}: {e}")
             return
         try:
             parsed = parse(text)
@@ -227,7 +234,7 @@ class CommandHandler:
         if params.get("pdf"):
             path = pdf_render.spec_pdf(
                 spec, pdf_render.make_filename("spec", spec["spc"]))
-            self.client.upload_file(
+            self._send_file(
                 room_id, path, message=f"Спецификация {spec['spc']} (PDF)")
 
     def _do_intervals(self, room_id: str, params: dict) -> None:
@@ -300,9 +307,30 @@ class CommandHandler:
         caption = (f"Протокол: МСК {data.get('msk') or '—'},"
                    f" спецификация {data.get('spc') or '—'},"
                    f" резонаторов {len(nums)}")
-        self.client.upload_file(room_id, path, message=caption)
+        self._send_file(room_id, path, message=caption)
 
     # ---------------------------------------------------------------- misc
+    def _send_file(self, room_id: str, path: str, message: str = "") -> None:
+        """Загрузка файла; если не проходит — страницами-картинками."""
+        try:
+            self.client.upload_file(room_id, path, message=message)
+            return
+        except RocketChatError as e:
+            log.warning("Загрузка %s не удалась: %s — пробую страницами",
+                        os.path.basename(path), e)
+        pages = pdf_render.pdf_pages_png(path)
+        if not pages:
+            self.client.send_message(
+                room_id,
+                f"[ERR] Файл отправить не удалось: {e}\n"
+                "Для запасной отправки страницами-картинками установите "
+                "PyMuPDF: pip install pymupdf")
+            return
+        self.client.send_message(
+            room_id, f"Файл не прошёл, отправляю страницами ({len(pages)} шт).")
+        for i, png in enumerate(pages, 1):
+            self.client.upload_file(room_id, png, message=f"{message} — стр. {i}")
+
     @staticmethod
     def _error_text(res: dict) -> str:
         msg = f"[ERR] {res.get('error')}"

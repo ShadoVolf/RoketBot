@@ -204,11 +204,32 @@ class RocketChatClient:
         if buf:
             self.send_message(room_id, "\n".join(buf))
 
+    # у части серверов/прокси rooms.upload отдаёт 404 для лички — пробуем
+    # типовые эндпоинты загрузки по цепочке
+    _UPLOAD_ENDPOINTS = ("rooms.upload", "im.upload",
+                         "channels.upload", "groups.upload")
+
     def upload_file(self, room_id: str, file_path: str, message: str = "") -> None:
-        """Загрузка файла в чат (PDF и т.п.)."""
+        """Загрузка файла в чат (PDF и т.п.) с перебором эндпоинтов при 404."""
+        last_err: Optional[RocketChatError] = None
+        for ep in self._UPLOAD_ENDPOINTS:
+            try:
+                self._upload_via(ep, room_id, file_path, message)
+                return
+            except RocketChatError as e:
+                last_err = e
+                if "HTTP 404" not in str(e):
+                    raise
+                log.info("%s: 404 для комнаты %s — пробую следующий эндпоинт",
+                         ep, room_id)
+        assert last_err is not None
+        raise last_err
+
+    def _upload_via(self, endpoint: str, room_id: str,
+                    file_path: str, message: str) -> None:
         with open(file_path, "rb") as fh:
             resp = self.session.post(
-                f"{self.base_url}/api/v1/rooms.upload/{room_id}",
+                f"{self.base_url}/api/v1/{endpoint}/{room_id}",
                 data={"msg": message} if message else None,
                 files={"file": (os.path.basename(file_path), fh)},
                 timeout=120)
@@ -216,9 +237,9 @@ class RocketChatClient:
             data = resp.json()
         except ValueError as e:
             raise RocketChatError(
-                f"rooms.upload: HTTP {resp.status_code}") from e
+                f"{endpoint}: HTTP {resp.status_code}: {resp.text[:120]!r}") from e
         if not data.get("success"):
-            raise RocketChatError(f"rooms.upload: {data.get('error') or data}")
+            raise RocketChatError(f"{endpoint}: {data.get('error') or data}")
         self._remember_own((data.get("message") or {}).get("_id"), message)
         log.info("Ответ → %s: файл %s (%d байт): %s",
                  room_id, os.path.basename(file_path),

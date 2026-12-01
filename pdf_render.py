@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
 import time
 from typing import Optional
 
@@ -259,3 +260,26 @@ def make_filename(prefix: str, key: str) -> str:
     directory = SETTINGS.reports_dir
     directory.mkdir(parents=True, exist_ok=True)
     return str(directory / f"{prefix}_{safe}_{time.strftime('%Y%m%d_%H%M%S')}.pdf")
+
+
+def pdf_pages_png(pdf_path: str, dpi: int = 150) -> list[str]:
+    """
+    Страницы PDF -> PNG (запасной вариант, если загрузка файла не проходит).
+    Требует PyMuPDF (pip install pymupdf); без него возвращает [].
+    """
+    try:
+        import fitz  # PyMuPDF
+    except ImportError:
+        log.warning("PyMuPDF не установлен — отправка страницами-картинками "
+                    "недоступна (pip install pymupdf)")
+        return []
+    out_dir = tempfile.mkdtemp(prefix="rcbot_pdf_")
+    base = os.path.splitext(os.path.basename(pdf_path))[0]
+    paths: list[str] = []
+    with fitz.open(pdf_path) as doc:
+        for i, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=dpi)
+            p = os.path.join(out_dir, f"{base}_p{i + 1}.png")
+            pix.save(p)
+            paths.append(p)
+    return paths
