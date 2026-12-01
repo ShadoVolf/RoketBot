@@ -77,6 +77,7 @@ class Settings:
     spec_table: str = _get("DB_SPEC_TABLE", "specification")
     spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
     psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
+    psidatatemp_table: str = _get("DB_PSIDATA_TEMP_TABLE", "psidatatemp")
     protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
 
     # --- Прочее -------------------------------------------------------------

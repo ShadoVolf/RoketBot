@@ -11,6 +11,7 @@
   * «протокол ID 42» / «42»                    — реквизиты протокола
   * «протокол pdf мск 456 номера JN4450-JN4455» — PDF в чат (МСК + номера)
   * «протокол pdf ID 42»                        — PDF сохранённого протокола
+  * «тчх <номер>» / «график JN4450» / «замеры JN4450» — замеры резонатора + график ТЧХ
   * «help» / «помощь»
 
 Возвращает {'intent': str, 'params': dict} или None.
@@ -37,6 +38,7 @@ _SEARCH_SPEC_RE = re.compile(
     rf"(?:список|покажи|показать|найди|поищи)\s+{_SPEC_WORD}", re.I)
 
 _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
+_TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
 _INTERVAL_KW_RE = re.compile(r"интервал", re.I)
 _PROFILE_KW_RE = re.compile(r"профил", re.I)
 _MSK_RE = re.compile(r"\b(?:мск|msk)\s*[:№]?\s*([A-Za-zА-Яа-я0-9][\w\-.]*)", re.I)
@@ -236,6 +238,14 @@ def parse(text: str) -> Optional[dict]:
                 "msk": msk, "protokol_id": pid, "numbers": numbers or None,
                 "psi_type": psi}}
         return {"intent": "help", "params": {}}
+
+    # --- ТЧХ / замеры резонатора -----------------------------------------
+    if _TCHX_KW_RE.search(low):
+        mid = _ANY_ID_RE.search(t)
+        numbers = _extract_numbers(t, None)
+        return {"intent": "tchx", "params": {
+            "numbers": numbers or None,
+            "measure_id": int(mid.group(1)) if mid else None}}
 
     # голый ID протокола («42»)
     m = _BARE_DIGITS_RE.match(t)

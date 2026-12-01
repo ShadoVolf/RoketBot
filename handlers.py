@@ -6,6 +6,7 @@ import os
 import re
 from collections import deque
 
+import graph_service
 import interval_service
 import pdf_render
 import protocol_service
@@ -31,6 +32,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
+  • `тчх <номер>` / `график JN4450` — все замеры резонатора с графиком ТЧХ
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -131,6 +133,9 @@ class CommandHandler:
         log.info("Выбор %d из %d (комната %s)", idx + 1, len(options), room_id)
         if pend["kind"] == "msk":
             self._msk_flow(room_id, options[idx], pend.get("params") or {})
+        elif pend["kind"] == "tchx":
+            self._tchx_send(room_id, options[idx],
+                            (pend.get("params") or {}).get("numbers"))
         else:
             self._measure_flow(room_id, pend["msk"], options[idx],
                                pend.get("params") or {})
@@ -308,6 +313,53 @@ class CommandHandler:
                    f" спецификация {data.get('spc') or '—'},"
                    f" резонаторов {len(nums)}")
         self._send_file(room_id, path, message=caption)
+
+    def _do_tchx(self, room_id: str, params: dict) -> None:
+        measure_id = params.get("measure_id")
+        numbers = params.get("numbers")
+        if measure_id:
+            nums = [n for n in (numbers or []) if not n.isdigit()]
+            self._tchx_send(room_id, int(measure_id), nums or None)
+            return
+        if not numbers:
+            self.client.send_message(
+                room_id,
+                "Укажите номер резонатора: `тчх <номер>` "
+                "(например: `тчх JN4450`).")
+            return
+        measures = protocol_service.find_measures_by_numbers(numbers)
+        if not measures:
+            self.client.send_message(
+                room_id,
+                "Замеров с таким номером не найдено. "
+                "Проверьте номер (например: `тчх JN4450`).")
+            return
+        if len(measures) == 1:
+            self._tchx_send(room_id, measures[0]["measure_id"], numbers)
+            return
+        lines = [f"Замеров с номером {', '.join(numbers[:3])}"
+                 + ("…" if len(numbers) > 3 else "")
+                 + f": {len(measures)}. Укажите номер замера:"]
+        for i, mm in enumerate(measures, 1):
+            lines.append(
+                f"  {i}. ID {mm['measure_id'] or '—'}"
+                f" | {mm['msk'] or '—'} | {mm['date'] or '—'}"
+                f" | записей {mm['count']} | Спец {mm['spc'] or '—'}")
+        self.client.send_long(room_id, "\n".join(lines))
+        self._pending[room_id] = {
+            "kind": "tchx",
+            "options": [mm["measure_id"] for mm in measures],
+            "params": {"numbers": numbers}}
+        log.info("ТЧХ: %d замеров → ожидание выбора", len(measures))
+
+    def _tchx_send(self, room_id: str, measure_id, numbers) -> None:
+        data = graph_service.build_tchx(measure_id, numbers)
+        if data.get("error"):
+            self.client.send_long(room_id, self._error_text(data))
+            return
+        path = pdf_render.tchx_pdf(
+            data, pdf_render.make_filename("tchx", str(measure_id)))
+        self._send_file(room_id, path, message=data.get("caption") or "ТЧХ")
 
     # ---------------------------------------------------------------- misc
     def _send_file(self, room_id: str, path: str, message: str = "") -> None:
