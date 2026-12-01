@@ -111,17 +111,53 @@ def build_norms(row: dict, spc_map: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Публичный API
 # ---------------------------------------------------------------------------
+def load_spec_types() -> list[dict]:
+    """Имя + тип (NameR) из `specification` (для фильтра списка по типу)."""
+    try:
+        rows = db.fetchall(
+            f"SELECT `Name`, `NameR` FROM `{SETTINGS.spec_table}` "
+            "WHERE `Name` IS NOT NULL")
+    except Exception as e:
+        log.warning("specification (NameR): %s", e)
+        return []
+    return [{"name": str(r.get("Name") or "").strip(),
+             "type": str(r.get("NameR") or "").strip()}
+            for r in rows if str(r.get("Name") or "").strip()]
+
+
 def list_specs(search: str = "", limit: int = 100) -> dict:
+    """Список спецификаций; поиск по имени ИЛИ по типу (NameR).
+
+    «список спецификаций РК507» -> все спецификации с NameR = РК507
+    плюс имена, содержащие РК507.
+    """
     try:
         names = load_spec_names()
     except Exception as e:
         return db.db_error(e)
-    s = (search or "").strip().lower()
-    if s:
+
+    types: dict[str, str] = {}
+    for e in load_spec_types():
+        types.setdefault(e["name"], e["type"])
+
+    if (search or "").strip():
         from spec_resolver import _keys
-        keys = _keys(s)
-        names = [n for n in names if _keys(n) & keys or s in n.lower()]
-    return {"count": len(names), "specs": names[:limit]}
+        keys = _keys(search)
+        def _match(name: str) -> bool:
+            nk = _keys(name)
+            t = types.get(name, "")
+            return bool(
+                (nk & keys)
+                or any(k and (k in item or item in k)
+                       for k in keys for item in nk)
+                or (t and (_keys(t) & keys))
+            )
+        names = [n for n in names if _match(n)]
+
+    return {
+        "count": len(names),
+        "specs": [{"name": n, "type": types.get(n, "")} for n in names[:limit]],
+    }
 
 
 def get_spec(name: str) -> dict:
@@ -228,11 +264,26 @@ def format_spec_message(spec: dict) -> str:
 
 
 def format_specs_list(res: dict) -> str:
-    names = res["specs"]
-    if not names:
+    specs = res.get("specs") or []
+    if not specs:
         return "Спецификаций не найдено."
-    lines = [f"*Спецификации ({res['count']})*:"]
-    lines += [f"  • {n}" for n in names[:SETTINGS.max_rows_in_chat]]
-    if res["count"] > len(names[:SETTINGS.max_rows_in_chat]):
+
+    max_rows = SETTINGS.max_rows_in_chat
+    # если отфильтровано по одному типу — вывести заголовок типа
+    types = {s.get("type", "") for s in specs}
+    if len(types) == 1 and next(iter(types)):
+        lines = [f"*Спецификации типа {next(iter(types))} ({res['count']})*:"]
+    else:
+        lines = [f"*Спецификации ({res['count']})*:"]
+
+    shown = specs[:max_rows]
+    # тип указываем, только если в выборке несколько разных
+    multi = len({s.get("type", "") for s in shown}) > 1
+    for s in shown:
+        line = f"  • {s['name']}"
+        if multi and s.get("type"):
+            line += f" — {s['type']}"
+        lines.append(line)
+    if res["count"] > len(shown):
         lines.append(f"  … всего {res['count']}, уточните поиск")
     return "\n".join(lines)

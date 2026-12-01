@@ -258,7 +258,11 @@ class RocketChatClient:
     def _to_incoming(self, msg: dict, room_type: str,
                      room_id: str, room_name: str) -> Optional[Incoming]:
         user = msg.get("u") or {}
-        if user.get("_id") == self.user_id:      # собственные сообщения бота
+        # собственные сообщения бота (по uid и по имени — защита от циклов,
+        # в т.ч. когда бот отвечает в канале текстом со словом «спецификация»)
+        if user.get("_id") == self.user_id:
+            return None
+        if str(user.get("username") or "").lower() == self.bot_username.lower():
             return None
         text = msg.get("msg") or ""
         mentioned = any(
