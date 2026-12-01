@@ -231,6 +231,22 @@ class RocketChatClient:
                 log.warning("%s %s пропущена: %s", room_type, rid, e)
         return out
 
+    def send_to_channel(self, channel: str, text: str) -> None:
+        """Сообщение в канал/группу по имени (например 'PKRF_Data')."""
+        name = (channel or "").strip().lstrip("#")
+        if not name:
+            raise RocketChatError("Канал не задан (RC_STARTUP_CHANNEL / ALERT_CHANNEL)")
+        resp = self.session.post(
+            f"{self.base_url}/api/v1/chat.postMessage",
+            json={"channel": f"#{name}", "text": text},
+            timeout=self.timeout)
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise RocketChatError(f"chat.postMessage: HTTP {resp.status_code}") from e
+        if not data.get("success"):
+            raise RocketChatError(f"chat.postMessage(#{name}): {data.get('error') or data}")
+
     def _to_incoming(self, msg: dict, room_type: str,
                      room_id: str, room_name: str) -> Optional[Incoming]:
         user = msg.get("u") or {}
@@ -241,9 +257,11 @@ class RocketChatClient:
             m.get("username") == self.bot_username
             for m in msg.get("mentions") or []
         ) or text.lower().startswith(f"@{self.bot_username.lower()}")
-        # в каналах/группах отвечаем только на обращения @bot ...
+        # в каналах/группах: @bot ... либо сообщение начинается с команды
         if room_type != "dm" and not mentioned:
-            return None
+            from chat_parser import looks_like_command
+            if not looks_like_command(text):
+                return None
         return Incoming(
             room_id=room_id,
             room_type=room_type,
@@ -272,6 +290,8 @@ class RocketChatClient:
             # первый опрос: запоминаем позицию, старую историю не обрабатываем
             if msgs:
                 self._cursors[room_id] = _ts_str(msgs[-1])
+                log.info("Комната %s (%s): курсор установлен, старые сообщения (%d шт) "
+                         "не обрабатываются", room_id, endpoint, len(msgs))
             return iter(())
         if msgs:
             self._cursors[room_id] = _ts_str(msgs[-1])
