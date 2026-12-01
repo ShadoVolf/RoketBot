@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Optional
 
 from sqlalchemy import create_engine, text
@@ -20,31 +21,64 @@ from config import SETTINGS
 log = logging.getLogger(__name__)
 
 _engine: Optional[Engine] = None
-_engine_failed = False
+_engine_failed_at: float = 0.0
+# после сбоя подключения повторная попытка не раньше, чем через столько секунд
+_ENGINE_RETRY_AFTER = 60.0
+
+
+def _connect_args() -> dict:
+    """Таймауты MySQL: зависший запрос не должен блокировать цикл бота навсегда."""
+    if not SETTINGS.db_url.startswith("mysql"):
+        return {}
+    return {
+        "connect_timeout": 10,
+        "read_timeout": 120,
+        "write_timeout": 120,
+    }
 
 
 def get_engine() -> Optional[Engine]:
-    """Ленивое создание движка; None, если БД не сконфигурирована."""
-    global _engine, _engine_failed
+    """Ленивое создание движка; None, если БД не сконфигурирована/недоступна.
+
+    После сбоя подключения движок пересоздаётся не чаще раза в минуту —
+    бот восстанавливается сам, без перезапуска.
+    """
+    global _engine, _engine_failed_at
     if _engine is not None:
         return _engine
-    if _engine_failed or not SETTINGS.db_url:
+    if not SETTINGS.db_url:
+        return None
+    if _engine_failed_at and time.time() - _engine_failed_at < _ENGINE_RETRY_AFTER:
         return None
     try:
         _engine = create_engine(
             SETTINGS.db_url,
             pool_pre_ping=True,
             pool_recycle=3600,
+            pool_timeout=15,
+            connect_args=_connect_args(),
             future=True,
         )
         with _engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         log.info("БД подключена")
     except Exception as e:
-        _engine_failed = True
-        log.error("Не удалось подключиться к БД: %s", e)
+        _engine_failed_at = time.time()
+        _dispose_failed_engine()
+        log.error("Не удалось подключиться к БД (повтор через %d c): %s",
+                  int(_ENGINE_RETRY_AFTER), e)
         return None
     return _engine
+
+
+def _dispose_failed_engine() -> None:
+    global _engine
+    if _engine is not None:
+        try:
+            _engine.dispose()
+        except Exception:                            # noqa: BLE001
+            pass
+    _engine = None
 
 
 def db_available() -> bool:

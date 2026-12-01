@@ -11,6 +11,7 @@
   * «протокол ID 42» / «42»                    — реквизиты протокола
   * «протокол pdf мск 456 номера JN4450-JN4455» — PDF в чат (МСК + номера)
   * «протокол pdf ID 42»                        — PDF сохранённого протокола
+  * «тчх <номер>» / «график JN4450» / «замеры JN4450» — замеры резонатора + график ТЧХ
   * «help» / «помощь»
 
 Возвращает {'intent': str, 'params': dict} или None.
@@ -20,12 +21,16 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from spec_resolver import SPEC_CODE_RE
+from spec_resolver import SPEC_CODE_RE, SPEC_MODEL_RE
 
 _SPEC_WORD = r"(?:спецификац\w*|спек\w*|spc|spec)"
 _PDF_KW_RE = re.compile(r"\b(?:pdf|пдф)\b|напечат\w*|распечат\w*|печать", re.I)
 
 _HELP_RE = re.compile(r"^\s*(?:/start|help|помощь|команды|\?)\s*$", re.I)
+# «чистый» код спецификации без граничных условий (для fullmatch-проверок)
+_BARE_CODE_PAT = SPEC_CODE_RE.pattern.replace(
+    r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
+    r"(?![A-Za-zА-Яа-я0-9])", "")
 _SPEC_LIST_RE = re.compile(
     rf"(?:список|покажи|показать|какие)\s+{_SPEC_WORD}"
     rf"|{_SPEC_WORD}\w*\s+список", re.I)
@@ -33,13 +38,14 @@ _SEARCH_SPEC_RE = re.compile(
     rf"(?:список|покажи|показать|найди|поищи)\s+{_SPEC_WORD}", re.I)
 
 _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
+_TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
 _INTERVAL_KW_RE = re.compile(r"интервал", re.I)
 _PROFILE_KW_RE = re.compile(r"профил", re.I)
 _MSK_RE = re.compile(r"\b(?:мск|msk)\s*[:№]?\s*([A-Za-zА-Яа-я0-9][\w\-.]*)", re.I)
 _PROTOCOL_ID_RE = re.compile(
     r"(?:протокол\w*[\s№#:]*(?:id\s*)?|id\s*протокол\w*[\s№#:]*)\s*(\d{2,})", re.I)
 _ANY_ID_RE = re.compile(r"\b(?:id|№|no\.?)\s*[:=#]?\s*(\d{2,})", re.I)
-_BARE_DIGITS_RE = re.compile(r"^\s*(\d{3,})\s*$")
+_BARE_DIGITS_RE = re.compile(r"^\s*(\d{2,})\s*$")
 _PSI_RE = re.compile(r"\bпси\b", re.I)
 _OTK_RE = re.compile(r"\bотк\b|предъяв", re.I)
 _NUMBERS_KW_RE = re.compile(
@@ -145,6 +151,14 @@ def _extract_interval_target(text: str) -> Optional[str]:
     return None
 
 
+def _bare_spec_query(t: str) -> str:
+    """Очистить вставленную строку списка: «• РК450-10М-145-5 — РК450» -> код."""
+    s = t.strip().lstrip("•·◦-–— \t").strip()
+    s = re.sub(r"\([^)]*\)\s*$", "", s).strip()
+    s = re.split(r"\s+[—–]\s+", s)[0].strip()
+    return s.strip(" \t:;,…")
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
@@ -177,9 +191,14 @@ def parse(text: str) -> Optional[dict]:
     if re.search(rf"{_SPEC_WORD}", low):
         if _SEARCH_SPEC_RE.search(t) or _SPEC_LIST_RE.search(t):
             m = re.search(rf"{_SPEC_WORD}\w*\s*[:№]?\s*(.+)", t, re.I)
+            rest = (m.group(1) or "").strip() if m else ""
+            if rest and re.fullmatch(_BARE_CODE_PAT, rest, re.I):
+                # «список спецификаций РК546Н-100М» — это запрос конкретной
+                return {"intent": "spec_show", "params": {
+                    "spc": code_val or rest, "pdf": bool(_PDF_KW_RE.search(low))}}
             search = ""
-            if m and not SPEC_CODE_RE.search(m.group(1) or ""):
-                search = (m.group(1) or "").strip()
+            if rest and not SPEC_CODE_RE.search(rest):
+                search = rest
             if search.lower() in ("список", "pdf", "пдф"):
                 search = ""
             return {"intent": "spec_list", "params": {"search": search}}
@@ -188,14 +207,18 @@ def parse(text: str) -> Optional[dict]:
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
         return {"intent": "spec_list", "params": {"search": ""}}
 
-    # код спецификации без ключевого слова («рк507-98.415м-220»)
-    if code_val and re.fullmatch(
-            SPEC_CODE_RE.pattern.replace(
-                r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
-                r"(?![A-Za-zА-Яа-я0-9])", ""),
-            t.strip()):
+    if code_val and re.fullmatch(_BARE_CODE_PAT, t.strip(), re.I):
         return {"intent": "spec_show", "params": {
             "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+    if code_val:
+        bare = _bare_spec_query(t)
+        if bare != t.strip() and re.fullmatch(_BARE_CODE_PAT, bare, re.I):
+            return {"intent": "spec_show", "params": {
+                "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+
+    # модель без частоты («РК450», «РК546Н») — список спецификаций типа
+    if re.fullmatch(SPEC_MODEL_RE.pattern, t.strip(), re.I):
+        return {"intent": "spec_list", "params": {"search": t.strip()}}
 
     # --- протоколы --------------------------------------------------------
     if _PROTOCOL_KW_RE.search(low):
@@ -215,6 +238,14 @@ def parse(text: str) -> Optional[dict]:
                 "msk": msk, "protokol_id": pid, "numbers": numbers or None,
                 "psi_type": psi}}
         return {"intent": "help", "params": {}}
+
+    # --- ТЧХ / замеры резонатора -----------------------------------------
+    if _TCHX_KW_RE.search(low):
+        mid = _ANY_ID_RE.search(t)
+        numbers = _extract_numbers(t, None)
+        return {"intent": "tchx", "params": {
+            "numbers": numbers or None,
+            "measure_id": int(mid.group(1)) if mid else None}}
 
     # голый ID протокола («42»)
     m = _BARE_DIGITS_RE.match(t)

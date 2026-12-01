@@ -2,15 +2,27 @@
 
 Порядок приоритетов: переменные окружения > файл .env > значения по умолчанию.
 
-Файл .env кладётся рядом с main.py (см. .env.example).
+Файл .env кладётся рядом с main.py / rocketbot.exe (см. .env.example).
+При запуске из PyInstaller-сборки .env ищется рядом с .exe.
 """
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_BASE_DIR = Path(__file__).resolve().parent
+
+def _get_base_dir() -> Path:
+    """Папка с .exe (PyInstaller) или с исходниками."""
+    if getattr(sys, "frozen", False):
+        # Запущено как собранный .exe — берём каталог, где лежит бинарник
+        return Path(sys.executable).resolve().parent
+    # Обычный запуск из исходников
+    return Path(__file__).resolve().parent
+
+
+_BASE_DIR = _get_base_dir()
 
 
 def _load_dotenv(path: Path) -> None:

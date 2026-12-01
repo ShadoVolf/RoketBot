@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections import deque
+from typing import Optional
 
+import graph_service
 import interval_service
 import pdf_render
 import protocol_service
 import spec_service
 from chat_parser import parse
-from rc_client import Incoming, RocketChatClient
+from rc_client import Incoming, RocketChatClient, RocketChatError
 
 log = logging.getLogger(__name__)
 
@@ -24,11 +27,13 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `температурные интервалы РК507-98.415М-220` — интервалы спецификации
   • `интервал -30...60 step 5` — профиль интервала со всеми точками
   • `список интервалов [текст]` — какие температурные профили есть
-  • `протоколы мск 456` — сохранённые протоколы по МСК
+  • `протоколы мск 426-770` — поиск по части номера МСК
   • `протокол ID 42` — реквизиты протокола
+  • если МСК или замеров несколько — бот выведет список, ответьте номером («отмена» — сброс)
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
+  • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -47,6 +52,7 @@ class CommandHandler:
         # анти-цикл/дубли: каждое сообщение обрабатываем ровно один раз
         self._seen_order: deque[str] = deque()
         self._seen_ids: set[str] = set()
+        self._pending: dict[str, dict] = {}
 
     def _mark_seen(self, msg_id: str) -> bool:
         """True — сообщение ранее не обрабатывалось (и теперь помечено)."""
@@ -67,13 +73,30 @@ class CommandHandler:
             log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
             return
         text = self._strip_mention(inc.text)
-        parsed = parse(text)
+        log.info("Разбор запроса от @%s в %s: %r",
+                 inc.username, inc.room_name or inc.room_type, text)
+        try:
+            if self._consume_pending(inc.room_id, text):
+                return
+        except Exception as e:                       # noqa: BLE001
+            log.exception("Ошибка обработки выбора (id=%s)", inc.msg_id)
+            self.client.send_message(
+                inc.room_id, f"[ERR] {type(e).__name__}: {e}")
+            return
+        try:
+            parsed = parse(text)
+        except Exception:                            # noqa: BLE001
+            log.exception("Ошибка разбора сообщения (id=%s)", inc.msg_id)
+            parsed = None
         if parsed is None:
+            log.info("Разбор: не распознано → %s",
+                     "сообщение об ошибке" if inc.room_type == "dm"
+                     else "без ответа (канал)")
             if inc.room_type == "dm":
                 self.client.send_message(inc.room_id, ERROR_TEXT)
             return
         intent, params = parsed["intent"], parsed["params"]
-        log.info("msg %s/%s -> %s %s", inc.room_type, inc.username, intent, params)
+        log.info("Разбор: intent=%s params=%s", intent, params)
         try:
             getattr(self, f"_do_{intent}")(inc.room_id, params)
         except Exception as e:                       # noqa: BLE001
@@ -83,6 +106,105 @@ class CommandHandler:
     @staticmethod
     def _strip_mention(text: str) -> str:
         return re.sub(rf"@\S+\s*", "", text or "", count=1).strip()
+
+    # ------------------------------------------------- выбор из списка
+    _CANCEL_RE = re.compile(r"^(?:отмена|cancel|стоп)\s*$", re.I)
+
+    def _consume_pending(self, room_id: str, text: str) -> bool:
+        """Обработать ответ-выбор («1», «отмена») для активного списка."""
+        pend = self._pending.get(room_id)
+        if not pend:
+            return False
+        low = (text or "").strip().lower()
+        if self._CANCEL_RE.match(low):
+            del self._pending[room_id]
+            log.info("Выбор отменён (комната %s)", room_id)
+            self.client.send_message(room_id, "Выбор отменён.")
+            return True
+        m = re.fullmatch(r"\d{1,3}", low)
+        if not m:
+            return False
+        options = pend["options"]
+        idx = int(m.group(0)) - 1
+        if not 0 <= idx < len(options):
+            self.client.send_message(
+                room_id, f"Укажите номер 1–{len(options)} или «отмена».")
+            return True
+        del self._pending[room_id]
+        log.info("Выбор %d из %d (комната %s)", idx + 1, len(options), room_id)
+        if pend["kind"] == "msk":
+            self._msk_flow(room_id, options[idx], pend.get("params") or {})
+        else:
+            self._measure_flow(room_id, pend["msk"], options[idx],
+                               pend.get("params") or {})
+        return True
+
+    def _resolve_msk(self, room_id: str, params: dict) -> None:
+        """Поиск МСК по подстроке в psidata (как search_archive_msk в Archive_View)."""
+        msk = params.get("msk") or ""
+        variants = protocol_service.search_msk_variants(msk)
+        if not variants:
+            log.info("МСК %r: подстрочных совпадений в psidata нет", msk)
+            res = protocol_service.search_protocols(
+                msk=msk, numbers=params.get("numbers"),
+                psi_type=params.get("psi_type"))
+            self.client.send_long(room_id, protocol_service.format_search_result(res))
+            return
+        if len(variants) > 1:
+            lines = [f"По «{msk}» найдено МСК: {len(variants)}. Укажите номер:"]
+            for i, v in enumerate(variants, 1):
+                lines.append(f"  {i}. {v}")
+            self.client.send_long(room_id, "\n".join(lines))
+            self._pending[room_id] = {"kind": "msk", "options": variants,
+                                      "params": params}
+            log.info("МСК по %r: %d шт → ожидание выбора", msk, len(variants))
+            return
+        self._msk_flow(room_id, variants[0], params)
+
+    def _msk_flow(self, room_id: str, msk: str, params: dict) -> None:
+        """Точный МСК найден: один замер — сразу, несколько — список на выбор."""
+        measures = protocol_service.measurements_for_msk(msk)
+        if not measures:
+            self.client.send_message(
+                room_id, f"[ERR] В psidata нет записей для МСК {msk}")
+            return
+        if len(measures) > 1 and not params.get("numbers"):
+            lines = [f"МСК {msk}: замеров {len(measures)}. Укажите номер замера:"]
+            for i, mm in enumerate(measures, 1):
+                lines.append(
+                    f"  {i}. ID {mm['measure_id'] or '—'}"
+                    f" | {mm['date'] or '—'} | записей {mm['count']}"
+                    f" | Спец {mm['spc'] or '—'}")
+            self.client.send_long(room_id, "\n".join(lines))
+            self._pending[room_id] = {
+                "kind": "measure", "msk": msk,
+                "options": [mm["measure_id"] for mm in measures],
+                "params": params}
+            log.info("МСК %s: %d замеров → ожидание выбора", msk, len(measures))
+            return
+        self._measure_flow(room_id, msk, measures[0]["measure_id"], params)
+
+    def _measure_flow(self, room_id: str, msk: str, measure_id,
+                      params: dict) -> None:
+        if params.get("pdf"):
+            self._protocol_pdf(room_id, msk=msk, numbers=params.get("numbers"),
+                               measure_id=measure_id)
+            return
+        summary = protocol_service.measure_summary(msk, measure_id)
+        if not summary.get("error") and not summary.get("protocol_n"):
+            try:
+                prot = protocol_service.search_protocols(msk=msk, limit=1)
+                if prot.get("protocols"):
+                    summary["protocol_n"] = \
+                        prot["protocols"][0].get("protokol_n")
+            except Exception:                          # noqa: BLE001
+                pass
+        self.client.send_long(
+            room_id, protocol_service.format_measure_summary(summary))
+        if not summary.get("error"):
+            # сам протокол — тем же вложением, что и таблица спецификации
+            self._protocol_pdf(room_id, msk=msk, numbers=params.get("numbers"),
+                               measure_id=measure_id)
 
     # ------------------------------------------------------------ intents
     def _do_help(self, room_id: str, params: dict) -> None:
@@ -115,7 +237,7 @@ class CommandHandler:
         if params.get("pdf"):
             path = pdf_render.spec_pdf(
                 spec, pdf_render.make_filename("spec", spec["spc"]))
-            self.client.upload_file(
+            self._send_file(
                 room_id, path, message=f"Спецификация {spec['spc']} (PDF)")
 
     def _do_intervals(self, room_id: str, params: dict) -> None:
@@ -139,9 +261,13 @@ class CommandHandler:
         self.client.send_long(room_id, interval_service.format_profiles_list(res))
 
     def _do_protocol_search(self, room_id: str, params: dict) -> None:
-        if params.get("protokol_id") and not params.get("msk"):
+        if (params.get("protokol_id") and not params.get("msk")
+                and not params.get("numbers")):
             info = protocol_service.get_protocol_info(int(params["protokol_id"]))
             self.client.send_long(room_id, protocol_service.format_protocol_info(info))
+            return
+        if params.get("msk") and not params.get("numbers"):
+            self._resolve_msk(room_id, params)
             return
         res = protocol_service.search_protocols(
             msk=params.get("msk"),
@@ -167,7 +293,14 @@ class CommandHandler:
             msk = info.get("msk")
             numbers = info.get("numbers") or None
 
-        data = protocol_service.collect_measurements(msk=msk, numbers=numbers)
+        if msk and not numbers:
+            self._resolve_msk(room_id, {**params, "msk": msk, "pdf": True})
+            return
+        self._protocol_pdf(room_id, msk=msk, numbers=numbers, measure_id=None)
+
+    def _protocol_pdf(self, room_id: str, msk, numbers, measure_id) -> None:
+        data = protocol_service.collect_measurements(
+            msk=msk, numbers=numbers, measure_id=measure_id)
         if data.get("error"):
             self.client.send_long(room_id, self._error_text(data))
             return
@@ -177,9 +310,107 @@ class CommandHandler:
         caption = (f"Протокол: МСК {data.get('msk') or '—'},"
                    f" спецификация {data.get('spc') or '—'},"
                    f" резонаторов {len(nums)}")
-        self.client.upload_file(room_id, path, message=caption)
+        self._send_file(room_id, path, message=caption)
+
+    # замеров на один номер может быть несколько — выдаём последовательно,
+    # без файла-PDF: спецификация с измерениями + графики ТЧХ и R картинками
+    _TCHX_MAX_MEASURES = 10
+
+    def _do_tchx(self, room_id: str, params: dict) -> None:
+        measure_id = params.get("measure_id")
+        numbers = params.get("numbers")
+        if measure_id:
+            measures = [{"measure_id": int(measure_id)}]
+        elif numbers:
+            measures = protocol_service.find_measures_by_numbers(numbers)
+        else:
+            self.client.send_message(
+                room_id,
+                "Укажите номер резонатора: `тчх <номер>` "
+                "(например: `тчх JN4450`).")
+            return
+        if not measures:
+            self.client.send_message(
+                room_id,
+                "Замеров с таким номером не найдено. "
+                "Проверьте номер (например: `тчх JN4450`).")
+            return
+        note = ""
+        if len(measures) > self._TCHX_MAX_MEASURES:
+            note = (f"\n(показаны первые {self._TCHX_MAX_MEASURES} из "
+                    f"{len(measures)} замеров)")
+            measures = measures[:self._TCHX_MAX_MEASURES]
+        if len(measures) > 1:
+            self.client.send_message(
+                room_id,
+                f"Замеров с номером {', '.join(numbers[:3])}"
+                + ("…" if len(numbers) > 3 else "")
+                + f": {len(measures)} — выдаю последовательно.{note}")
+        for mm in measures:
+            self._tchx_send(room_id, mm["measure_id"], numbers)
+
+    def _tchx_send(self, room_id: str, measure_id, numbers) -> None:
+        data = graph_service.build_tchx(measure_id, numbers)
+        if data.get("error"):
+            self.client.send_long(room_id, self._error_text(data))
+            return
+        spec_text = self._tchx_spec_text(data.get("spc"), data.get("measured"))
+        if spec_text:
+            self.client.send_long(room_id, spec_text)
+        self._send_chart(room_id, data, "ТЧХ")
+        rdata = graph_service.build_r(measure_id, numbers)
+        if rdata.get("error"):
+            log.info("График R (замер %s): %s", measure_id, rdata.get("error"))
+            self.client.send_message(
+                room_id,
+                f"График R: нет точек сопротивления для замера {measure_id}.")
+            return
+        self._send_chart(room_id, rdata, "R")
+
+    def _send_chart(self, room_id: str, data: dict, label: str) -> None:
+        try:
+            png = pdf_render.tchx_chart_png(data)
+        except Exception as e:                      # noqa: BLE001
+            log.exception("Не удалось отрисовать график %s", label)
+            self.client.send_message(
+                room_id,
+                f"[ERR] Не удалось отрисовать график {label}: {e}\n"
+                "Установите matplotlib: pip install matplotlib")
+            return
+        self.client.upload_file(
+            room_id, png, message=data.get("caption") or label)
+
+    @staticmethod
+    def _tchx_spec_text(spc, measured=None) -> Optional[str]:
+        if not spc:
+            return None
+        spec = spec_service.get_spec(str(spc))
+        if spec.get("error"):
+            return None
+        return spec_service.format_spec_message(spec, measured=measured)
 
     # ---------------------------------------------------------------- misc
+    def _send_file(self, room_id: str, path: str, message: str = "") -> None:
+        """Загрузка файла; если не проходит — страницами-картинками."""
+        try:
+            self.client.upload_file(room_id, path, message=message)
+            return
+        except RocketChatError as e:
+            log.warning("Загрузка %s не удалась: %s — пробую страницами",
+                        os.path.basename(path), e)
+        pages = pdf_render.pdf_pages_png(path)
+        if not pages:
+            self.client.send_message(
+                room_id,
+                f"[ERR] Файл отправить не удалось: {e}\n"
+                "Для запасной отправки страницами-картинками установите "
+                "PyMuPDF: pip install pymupdf")
+            return
+        self.client.send_message(
+            room_id, f"Файл не прошёл, отправляю страницами ({len(pages)} шт).")
+        for i, png in enumerate(pages, 1):
+            self.client.upload_file(room_id, png, message=f"{message} — стр. {i}")
+
     @staticmethod
     def _error_text(res: dict) -> str:
         msg = f"[ERR] {res.get('error')}"
@@ -189,4 +420,8 @@ class CommandHandler:
         if candidates:
             shown = ", ".join(str(c) for c in candidates[:10])
             msg += f"\n  Варианты: {shown}"
+        variants = res.get("msk_variants") or []
+        if variants:
+            shown = ", ".join(str(v) for v in variants[:10])
+            msg += f"\n  Варианты МСК: {shown}"
         return msg

@@ -4,3 +4,9 @@ SQLAlchemy>=2.0
 PyMySQL>=1.1
 cryptography>=42.0
 reportlab>=4.0
+# запасная отправка PDF страницами-картинками (если upload файла не проходит)
+PyMuPDF>=1.24
+# QR-код замера в шапке протокола (как в DashBoard_New/Temperature_Measure)
+qrcode>=7.4
+# график ТЧХ (аналог ResonatorGraph)
+matplotlib>=3.7
