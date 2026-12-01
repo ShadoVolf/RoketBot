@@ -268,11 +268,14 @@ def pdf_pages_png(pdf_path: str, dpi: int = 150) -> list[str]:
     Требует PyMuPDF (pip install pymupdf); без него возвращает [].
     """
     try:
-        import fitz  # PyMuPDF
+        import pymupdf as fitz
     except ImportError:
-        log.warning("PyMuPDF не установлен — отправка страницами-картинками "
-                    "недоступна (pip install pymupdf)")
-        return []
+        try:
+            import fitz  # старое имя PyMuPDF
+        except ImportError:
+            log.warning("PyMuPDF не установлен — отправка страницами-картинками "
+                        "недоступна (pip install pymupdf)")
+            return []
     out_dir = tempfile.mkdtemp(prefix="rcbot_pdf_")
     base = os.path.splitext(os.path.basename(pdf_path))[0]
     paths: list[str] = []
