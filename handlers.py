@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 
 import interval_service
 import pdf_render
@@ -36,14 +37,35 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
 ERROR_TEXT = ("Не удалось обработать запрос. Проверьте написание "
               "(например: `спецификация РК507-98.415М-220`) или отправьте `help`.")
 
+# сколько последних сообщений помним как обработанные (дедупликация)
+SEEN_MEMORY = 500
+
 
 class CommandHandler:
     def __init__(self, client: RocketChatClient) -> None:
         self.client = client
+        # анти-цикл/дубли: каждое сообщение обрабатываем ровно один раз
+        self._seen_order: deque[str] = deque()
+        self._seen_ids: set[str] = set()
+
+    def _mark_seen(self, msg_id: str) -> bool:
+        """True — сообщение ранее не обрабатывалось (и теперь помечено)."""
+        if not msg_id:
+            return True
+        if msg_id in self._seen_ids:
+            return False
+        self._seen_ids.add(msg_id)
+        self._seen_order.append(msg_id)
+        while len(self._seen_order) > SEEN_MEMORY:
+            self._seen_ids.discard(self._seen_order.popleft())
+        return True
 
     # ---------------------------------------------------------------- api
     def handle(self, inc: Incoming) -> None:
         """Обработать одно входящее сообщение."""
+        if not self._mark_seen(inc.msg_id):
+            log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
+            return
         text = self._strip_mention(inc.text)
         parsed = parse(text)
         if parsed is None:
