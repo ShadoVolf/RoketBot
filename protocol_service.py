@@ -206,7 +206,7 @@ def collect_measurements(msk: Optional[str] = None,
                          numbers: Optional[list[str]] = None,
                          spc: Optional[str] = None,
                          measure_id: Optional[int] = None,
-                         max_numbers: int = 40) -> dict:
+                         max_numbers: int = 200) -> dict:
     """Данные для PDF протокола: заголовок + нормы + измерения по номерам."""
     if not msk and not numbers:
         return {"error": "Нужны МСК или номера резонаторов",
@@ -252,8 +252,8 @@ def collect_measurements(msk: Optional[str] = None,
         return {"error": "В psidata нет записей для заданных МСК/номеров",
                 "hint": "Проверьте номер МСК и номера резонаторов (спецификация?)"}
     if len(rows) > max_numbers:
-        return {"error": f"Слишком много резонаторов ({len(rows)} > {max_numbers})",
-                "hint": "Укажите диапазон/список номеров точнее"}
+        return {"error": f"Слишком много записей ({len(rows)} > {max_numbers})",
+                "hint": "Укажите номера резонаторов или выберите конкретный замер"}
 
     first = rows[0]
     msk_val = msk or str(first.get("MSK") or "")

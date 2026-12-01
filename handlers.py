@@ -191,6 +191,10 @@ class CommandHandler:
                 pass
         self.client.send_long(
             room_id, protocol_service.format_measure_summary(summary))
+        if not summary.get("error"):
+            # сам протокол — тем же вложением, что и таблица спецификации
+            self._protocol_pdf(room_id, msk=msk, numbers=params.get("numbers"),
+                               measure_id=measure_id)
 
     # ------------------------------------------------------------ intents
     def _do_help(self, room_id: str, params: dict) -> None:
