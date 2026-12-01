@@ -178,12 +178,15 @@ class RocketChatClient:
 
     # ------------------------------------------------------------------ in
     def poll(self) -> list[Incoming]:
-        """Собрать новые сообщения из личных чатов, каналов и групп."""
+        """Собрать новые сообщения: личные чаты + заданный канал.
+
+        Личка — отвечаем напрямую; канал (RC_STARTUP_CHANNEL) — только на
+        упоминание @bot; приватные группы и прочие каналы не опрашиваются.
+        """
         updates: list[Incoming] = []
         updates += self._poll_dms()
         updates += self._poll_rooms(
             "channel", "channels.list.joined", "channels.history")
-        updates += self._poll_rooms("group", "groups.list", "groups.history")
         return updates
 
     def _poll_dms(self) -> list[Incoming]:
@@ -213,6 +216,8 @@ class RocketChatClient:
         return out
 
     def _poll_rooms(self, room_type: str, list_ep: str, hist_ep: str) -> list[Incoming]:
+        from config import SETTINGS
+        allowed = (SETTINGS.startup_channel or "").strip().lstrip("#").lower()
         try:
             data = self._get(list_ep)
         except RocketChatError as e:
@@ -221,7 +226,10 @@ class RocketChatClient:
         key = {"channel": "channels", "group": "groups"}[room_type]
         out: list[Incoming] = []
         for room in data.get(key) or []:
-            rid, name = room.get("_id"), room.get("name") or rid_placeholder(room)
+            rid, name = room.get("_id"), (room.get("name") or "").lower()
+            # бот отвечает только в заданном канале; приватные группы — никогда
+            if room_type == "group" or not allowed or name != allowed:
+                continue
             try:
                 for msg in self._fetch_history(hist_ep, rid):
                     inc = self._to_incoming(msg, room_type, rid, name)
@@ -257,11 +265,9 @@ class RocketChatClient:
             m.get("username") == self.bot_username
             for m in msg.get("mentions") or []
         ) or text.lower().startswith(f"@{self.bot_username.lower()}")
-        # в каналах/группах: @bot ... либо сообщение начинается с команды
+        # в каналах отвечаем только на упоминание @bot
         if room_type != "dm" and not mentioned:
-            from chat_parser import looks_like_command
-            if not looks_like_command(text):
-                return None
+            return None
         return Incoming(
             room_id=room_id,
             room_type=room_type,

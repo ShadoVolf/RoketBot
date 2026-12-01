@@ -75,10 +75,10 @@ def run() -> None:
         try:
             client.send_to_channel(SETTINGS.startup_channel,
                                    "✅ RocketBot запущен и готов к работе.\n"
-                                   "Личный чат: просто пишите команду. "
-                                   "В канале: @MeasureBot <команда> "
-                                   "или начните сообщение со слова "
-                                   "«спецификация» / «протокол» / «интервал».")
+                                   "В этом канале отвечаю на упоминание: "
+                                   f"@{SETTINGS.rc_bot_user} <команда>. "
+                                   "В личном чате — просто пишите команду "
+                                   "(help — справка).")
             log.info("Сообщение о готовности отправлено в #%s",
                      SETTINGS.startup_channel)
         except RocketChatError as e:
