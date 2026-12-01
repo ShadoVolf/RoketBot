@@ -67,8 +67,9 @@ def run() -> None:
     client = RocketChatClient(
         SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
     handler = CommandHandler(client)
-    log.info("Бот запущен: %s (polling каждые %s c)", SETTINGS.rc_url,
-             SETTINGS.poll_interval)
+    log.info("Бот запущен: %s (пользователь %s, polling каждые %s c, "
+             "канал %s)", SETTINGS.rc_url, SETTINGS.rc_bot_user,
+             SETTINGS.poll_interval, SETTINGS.startup_channel or "—")
 
     # сообщение о готовности в подключённый канал
     if SETTINGS.startup_channel:
@@ -89,8 +90,15 @@ def run() -> None:
     try:
         while True:
             try:
-                for inc in client.poll():
-                    handler.handle(inc)
+                updates = client.poll()
+                # изоляция сбоев: ошибка одного сообщения не должна ронять
+                # всю пачку и останавливать бота до перезапуска
+                for inc in updates:
+                    try:
+                        handler.handle(inc)
+                    except Exception:                    # noqa: BLE001
+                        log.exception("Не удалось обработать сообщение id=%s "
+                                      "от @%s", inc.msg_id, inc.username)
                 backoff = SETTINGS.poll_interval
             except RocketChatError as e:
                 log.error("Rocket.Chat: %s — повторный вход через %s c",

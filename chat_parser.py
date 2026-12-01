@@ -145,6 +145,14 @@ def _extract_interval_target(text: str) -> Optional[str]:
     return None
 
 
+def _bare_spec_query(t: str) -> str:
+    """Очистить вставленную строку списка: «• РК450-10М-145-5 — РК450» -> код."""
+    s = t.strip().lstrip("•·◦-–— \t").strip()
+    s = re.sub(r"\([^)]*\)\s*$", "", s).strip()
+    s = re.split(r"\s+[—–]\s+", s)[0].strip()
+    return s.strip(" \t:;,…")
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
@@ -188,14 +196,19 @@ def parse(text: str) -> Optional[dict]:
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
         return {"intent": "spec_list", "params": {"search": ""}}
 
-    # код спецификации без ключевого слова («рк507-98.415м-220»)
-    if code_val and re.fullmatch(
-            SPEC_CODE_RE.pattern.replace(
-                r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
-                r"(?![A-Za-zА-Яа-я0-9])", ""),
-            t.strip()):
+    # код спецификации без ключевого слова («рк507-98.415м-220»);
+    # также вставленная из списка строка «• РК450-10М-145-5 — РК450»
+    _bare_pat = SPEC_CODE_RE.pattern.replace(
+        r"(?<![A-Za-zА-Яа-я0-9])", "").replace(
+        r"(?![A-Za-zА-Яа-я0-9])", "")
+    if code_val and re.fullmatch(_bare_pat, t.strip(), re.I):
         return {"intent": "spec_show", "params": {
             "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+    if code_val:
+        bare = _bare_spec_query(t)
+        if bare != t.strip() and re.fullmatch(_bare_pat, bare, re.I):
+            return {"intent": "spec_show", "params": {
+                "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
 
     # --- протоколы --------------------------------------------------------
     if _PROTOCOL_KW_RE.search(low):

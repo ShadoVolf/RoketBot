@@ -86,6 +86,12 @@ class RocketChatClient:
         self._own_texts: set[str] = set()
         self._own_queue: deque[tuple[str, str]] = deque()
 
+    @staticmethod
+    def _preview(text: Optional[str], limit: int = 160) -> str:
+        """Текст для лога: в одну строку, обрезанный."""
+        flat = " ".join((text or "").split())
+        return flat if len(flat) <= limit else flat[:limit] + "…"
+
     def _apply_ssl_settings(self) -> None:
         """Настройка проверки SSL (RC_VERIFY_SSL / RC_CA_BUNDLE из .env)."""
         from config import SETTINGS
@@ -124,16 +130,21 @@ class RocketChatClient:
 
     def relogin(self) -> None:
         """Повторный вход после разрыва сессии."""
+        from config import SETTINGS
         self.session = requests.Session()
         self._apply_ssl_settings()
-        self._login(self.bot_username, os.environ["RC_BOT_PASSWORD"])
+        password = SETTINGS.rc_bot_password or os.environ.get("RC_BOT_PASSWORD", "")
+        self._login(self.bot_username, password)
         self._cursors.clear()
 
     def _get(self, endpoint: str, **params: Any) -> dict:
         clean = {k: v for k, v in params.items() if v is not None}
-        resp = self.session.get(
-            f"{self.base_url}/api/v1/{endpoint}", params=clean,
-            timeout=self.timeout)
+        try:
+            resp = self.session.get(
+                f"{self.base_url}/api/v1/{endpoint}", params=clean,
+                timeout=self.timeout)
+        except requests.RequestException as e:
+            raise RocketChatError(f"{endpoint}: сеть: {e}") from e
         try:
             data = resp.json()
         except ValueError as e:
@@ -159,10 +170,13 @@ class RocketChatClient:
                 self._own_texts.discard(old_text)
 
     def send_message(self, room_id: str, text: str) -> None:
-        resp = self.session.post(
-            f"{self.base_url}/api/v1/chat.postMessage",
-            json={"roomId": room_id, "text": text},
-            timeout=self.timeout)
+        try:
+            resp = self.session.post(
+                f"{self.base_url}/api/v1/chat.postMessage",
+                json={"roomId": room_id, "text": text},
+                timeout=self.timeout)
+        except requests.RequestException as e:
+            raise RocketChatError(f"chat.postMessage: сеть: {e}") from e
         try:
             data = resp.json()
         except ValueError as e:
@@ -171,6 +185,8 @@ class RocketChatClient:
         if not data.get("success"):
             raise RocketChatError(f"chat.postMessage: {data.get('error') or data}")
         self._remember_own((data.get("message") or {}).get("_id"), text)
+        log.info("Ответ → %s (%d симв.): %s",
+                 room_id, len(text), self._preview(text))
 
     def send_long(self, room_id: str, text: str, chunk_limit: int = 3500) -> None:
         """Отправка длинного текста кусками (по строкам)."""
@@ -204,6 +220,9 @@ class RocketChatClient:
         if not data.get("success"):
             raise RocketChatError(f"rooms.upload: {data.get('error') or data}")
         self._remember_own((data.get("message") or {}).get("_id"), message)
+        log.info("Ответ → %s: файл %s (%d байт): %s",
+                 room_id, os.path.basename(file_path),
+                 os.path.getsize(file_path), self._preview(message))
 
     # ------------------------------------------------------------------ in
     def poll(self) -> list[Incoming]:
@@ -216,6 +235,8 @@ class RocketChatClient:
         updates += self._poll_dms()
         updates += self._poll_rooms(
             "channel", "channels.list.joined", "channels.history")
+        if updates:
+            log.info("Опрос: %d новых сообщений", len(updates))
         return updates
 
     def _poll_dms(self) -> list[Incoming]:
@@ -291,16 +312,30 @@ class RocketChatClient:
         msg_id = str(msg.get("_id") or "")
         text = msg.get("msg") or ""
         norm_text = " ".join(text.split())
+        username = str(user.get("username") or "?")
+        place = f"[{room_type} {room_name or room_id}]"
+
+        def _skip(reason: str) -> None:
+            log.debug("Пропущено %s @%s (id=%s): %s — %s",
+                      place, username, msg_id, reason, self._preview(text))
+
         # --- анти-цикл: свои сообщения не обрабатываем -------------------
-        # 1) точное совпадение id/текста ранее отправленного сообщения
+        # 1) по автору: uid и имя пользователя
+        if user.get("_id") == self.user_id:
+            _skip("своё (uid)")
+            return None
+        if username.lower() == self.bot_username.lower():
+            _skip("своё (username)")
+            return None
+        # 2) точное совпадение id/текста ранее отправленного сообщения
         if msg_id and msg_id in self._own_ids:
+            _skip("своё (id)")
             return None
         if norm_text and norm_text in self._own_texts:
-            return None
-        # 2) по uid и по имени пользователя
-        if user.get("_id") == self.user_id:
-            return None
-        if str(user.get("username") or "").lower() == self.bot_username.lower():
+            _skip("текст совпадает с отправленным ботом")
+            log.info("Пропущено %s @%s (id=%s): текст сообщения совпадает "
+                     "с ранее отправленным ботом: %s",
+                     place, username, msg_id, self._preview(text))
             return None
         mentioned = any(
             m.get("username") == self.bot_username
@@ -308,13 +343,16 @@ class RocketChatClient:
         ) or text.lower().startswith(f"@{self.bot_username.lower()}")
         # в каналах отвечаем только на упоминание @bot
         if room_type != "dm" and not mentioned:
+            _skip("канал без упоминания")
             return None
+        log.info("Входящее %s @%s (id=%s): %s",
+                 place, username, msg_id, self._preview(text))
         return Incoming(
             room_id=room_id,
             room_type=room_type,
             room_name=room_name,
             user_id=user.get("_id", ""),
-            username=user.get("username", "?"),
+            username=username,
             text=text,
             ts=_ts_str(msg),
             mentioned_bot=mentioned,
@@ -334,6 +372,7 @@ class RocketChatClient:
             log.warning("%s(%s): %s", endpoint, room_id, e)
             return iter(())
         msgs = list(reversed(data.get("messages") or []))  # было: новые сверху
+        log.debug("%s(%s): получено %d сообщений", endpoint, room_id, len(msgs))
         if not cursor:
             # первый опрос: запоминаем позицию, старую историю не обрабатываем
             if msgs:

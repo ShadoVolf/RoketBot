@@ -67,13 +67,22 @@ class CommandHandler:
             log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
             return
         text = self._strip_mention(inc.text)
-        parsed = parse(text)
+        log.info("Разбор запроса от @%s в %s: %r",
+                 inc.username, inc.room_name or inc.room_type, text)
+        try:
+            parsed = parse(text)
+        except Exception:                            # noqa: BLE001
+            log.exception("Ошибка разбора сообщения (id=%s)", inc.msg_id)
+            parsed = None
         if parsed is None:
+            log.info("Разбор: не распознано → %s",
+                     "сообщение об ошибке" if inc.room_type == "dm"
+                     else "без ответа (канал)")
             if inc.room_type == "dm":
                 self.client.send_message(inc.room_id, ERROR_TEXT)
             return
         intent, params = parsed["intent"], parsed["params"]
-        log.info("msg %s/%s -> %s %s", inc.room_type, inc.username, intent, params)
+        log.info("Разбор: intent=%s params=%s", intent, params)
         try:
             getattr(self, f"_do_{intent}")(inc.room_id, params)
         except Exception as e:                       # noqa: BLE001
