@@ -159,7 +159,19 @@ curl -X POST http://localhost:8085/alert \
 Бот при этом не нужен: сервер использует ту же учётку бота и читает
 только общие модули `rc_client.py` / `config.py`.
 
+## Устранение неполадок
+
+**`SSLCertVerificationError: certificate verify failed` при запуске** —
+сервер Rocket.Chat использует внутренний/корпоративный сертификат, которого
+нет в хранилище Python. Варианты (в `.env`):
+
+* указать корпоративный корневой сертификат: `RC_CA_BUNDLE=C:/certs/root.crt`;
+* либо, только в доверенной сети, отключить проверку: `RC_VERIFY_SSL=false`.
+
 ## Отличия от ассистента DashBoard_New
+
+* Без LLM — детерминированный парсер (те же формулировки, что покрывает
+  `Assistant/spec_parser.py` и `Assistant/protocol_parser.py`).
 
 * Без LLM — детерминированный парсер (те же формулировки, что покрывает
   `Assistant/spec_parser.py` и `Assistant/protocol_parser.py`).

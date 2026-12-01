@@ -73,9 +73,26 @@ class RocketChatClient:
         self.bot_username = username
         self.user_id: Optional[str] = None
         self.session = requests.Session()
+        self._apply_ssl_settings()
         self._login(username, password)
         # room_id -> ts последнего обработанного сообщения
         self._cursors: dict[str, str] = {}
+
+    def _apply_ssl_settings(self) -> None:
+        """Настройка проверки SSL (RC_VERIFY_SSL / RC_CA_BUNDLE из .env)."""
+        from config import SETTINGS
+        if SETTINGS.rc_ca_bundle:
+            self.session.verify = SETTINGS.rc_ca_bundle
+            log.info("SSL: CA-бандл %s", SETTINGS.rc_ca_bundle)
+        elif not SETTINGS.rc_verify_ssl:
+            self.session.verify = False
+            try:
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            except Exception:
+                pass
+            log.warning("SSL: проверка сертификата сервера ОТКЛЮЧЕНА "
+                        "(RC_VERIFY_SSL=false) — только для доверенной сети!")
 
     # ------------------------------------------------------------------ core
     def _login(self, username: str, password: str) -> None:
@@ -100,6 +117,7 @@ class RocketChatClient:
     def relogin(self) -> None:
         """Повторный вход после разрыва сессии."""
         self.session = requests.Session()
+        self._apply_ssl_settings()
         self._login(self.bot_username, os.environ["RC_BOT_PASSWORD"])
         self._cursors.clear()
 
