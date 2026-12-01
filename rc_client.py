@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
 
@@ -28,6 +29,8 @@ import requests
 log = logging.getLogger(__name__)
 
 HISTORY_PAGE_SIZE = 50
+# сколько своих сообщений помним (id + текст) для защиты от циклов
+OWN_MEMORY = 500
 
 
 class RocketChatError(RuntimeError):
@@ -46,6 +49,7 @@ class Incoming:
     text: str
     ts: str                 # ISO-время сообщения (для курсора poll-а)
     mentioned_bot: bool
+    msg_id: str = ""        # _id сообщения (для дедупликации)
 
 
 def _ts_str(msg: dict) -> str:
@@ -77,6 +81,10 @@ class RocketChatClient:
         self._login(username, password)
         # room_id -> ts последнего обработанного сообщения
         self._cursors: dict[str, str] = {}
+        # --- защита от циклов на собственных ответах --------------------
+        self._own_ids: set[str] = set()
+        self._own_texts: set[str] = set()
+        self._own_queue: deque[tuple[str, str]] = deque()
 
     def _apply_ssl_settings(self) -> None:
         """Настройка проверки SSL (RC_VERIFY_SSL / RC_CA_BUNDLE из .env)."""
@@ -135,14 +143,34 @@ class RocketChatClient:
         return data
 
     # ------------------------------------------------------------------ out
+    def _remember_own(self, msg_id: Optional[str], text: Optional[str]) -> None:
+        """Запомнить своё исходящее сообщение (id + текст), чтобы не
+        обработать его самому в следующем опросе (анти-цикл)."""
+        norm_text = " ".join((text or "").split())
+        mid = msg_id or ""
+        self._own_ids.add(mid)
+        if norm_text:
+            self._own_texts.add(norm_text)
+        self._own_queue.append((mid, norm_text))
+        while len(self._own_queue) > OWN_MEMORY:
+            old_id, old_text = self._own_queue.popleft()
+            self._own_ids.discard(old_id)
+            if old_text:
+                self._own_texts.discard(old_text)
+
     def send_message(self, room_id: str, text: str) -> None:
         resp = self.session.post(
             f"{self.base_url}/api/v1/chat.postMessage",
             json={"roomId": room_id, "text": text},
             timeout=self.timeout)
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise RocketChatError(
+                f"chat.postMessage: HTTP {resp.status_code}") from e
         if not data.get("success"):
             raise RocketChatError(f"chat.postMessage: {data.get('error') or data}")
+        self._remember_own((data.get("message") or {}).get("_id"), text)
 
     def send_long(self, room_id: str, text: str, chunk_limit: int = 3500) -> None:
         """Отправка длинного текста кусками (по строкам)."""
@@ -175,6 +203,7 @@ class RocketChatClient:
                 f"rooms.upload: HTTP {resp.status_code}") from e
         if not data.get("success"):
             raise RocketChatError(f"rooms.upload: {data.get('error') or data}")
+        self._remember_own((data.get("message") or {}).get("_id"), message)
 
     # ------------------------------------------------------------------ in
     def poll(self) -> list[Incoming]:
@@ -254,17 +283,25 @@ class RocketChatClient:
             raise RocketChatError(f"chat.postMessage: HTTP {resp.status_code}") from e
         if not data.get("success"):
             raise RocketChatError(f"chat.postMessage(#{name}): {data.get('error') or data}")
+        self._remember_own((data.get("message") or {}).get("_id"), text)
 
     def _to_incoming(self, msg: dict, room_type: str,
                      room_id: str, room_name: str) -> Optional[Incoming]:
         user = msg.get("u") or {}
-        # собственные сообщения бота (по uid и по имени — защита от циклов,
-        # в т.ч. когда бот отвечает в канале текстом со словом «спецификация»)
+        msg_id = str(msg.get("_id") or "")
+        text = msg.get("msg") or ""
+        norm_text = " ".join(text.split())
+        # --- анти-цикл: свои сообщения не обрабатываем -------------------
+        # 1) точное совпадение id/текста ранее отправленного сообщения
+        if msg_id and msg_id in self._own_ids:
+            return None
+        if norm_text and norm_text in self._own_texts:
+            return None
+        # 2) по uid и по имени пользователя
         if user.get("_id") == self.user_id:
             return None
         if str(user.get("username") or "").lower() == self.bot_username.lower():
             return None
-        text = msg.get("msg") or ""
         mentioned = any(
             m.get("username") == self.bot_username
             for m in msg.get("mentions") or []
@@ -281,6 +318,7 @@ class RocketChatClient:
             text=text,
             ts=_ts_str(msg),
             mentioned_bot=mentioned,
+            msg_id=msg_id,
         )
 
     def _fetch_history(self, endpoint: str, room_id: str) -> Iterator[dict]:
