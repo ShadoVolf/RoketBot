@@ -49,6 +49,11 @@ class Settings:
     rc_bot_user: str = _get("RC_BOT_USER")
     rc_bot_password: str = _get("RC_BOT_PASSWORD")
     poll_interval: float = float(_get_int("RC_POLL_INTERVAL", 2))
+    # Проверка SSL-сертификата сервера: true/false или путь к CA-бандлу
+    # (корпоративный корневой сертификат), см. RC_VERIFY_SSL / RC_CA_BUNDLE.
+    rc_ca_bundle: str = _get("RC_CA_BUNDLE")
+    rc_verify_ssl: bool = _get("RC_VERIFY_SSL", "true").lower() not in (
+        "0", "false", "no", "off")
 
     # --- БД (MySQL, как в DashBoard_New) ------------------------------------
     db_url: str = _get(
