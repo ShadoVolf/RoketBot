@@ -7,12 +7,15 @@ import re
 from collections import deque
 from typing import Optional
 
+import ai_parser
 import graph_service
 import interval_service
 import pdf_render
 import protocol_service
 import spec_service
+import stats_service
 from chat_parser import parse
+from config import SETTINGS
 from rc_client import Incoming, RocketChatClient, RocketChatError
 
 log = logging.getLogger(__name__)
@@ -34,9 +37,14 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
   • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
+  • `статистика мск 456 [FL]` — статистика измерений (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам)
+  • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
+
+Нестандартные формулировки (без ключевых слов) бот разбирает через LLM,
+если задан LLM_BASE_URL (.env); иначе — только точные команды выше.
 """
 
 ERROR_TEXT = ("Не удалось обработать запрос. Проверьте написание "
@@ -89,6 +97,8 @@ class CommandHandler:
             log.exception("Ошибка разбора сообщения (id=%s)", inc.msg_id)
             parsed = None
         if parsed is None:
+            parsed = self._ai_parse(text)
+        if parsed is None:
             log.info("Разбор: не распознано → %s",
                      "сообщение об ошибке" if inc.room_type == "dm"
                      else "без ответа (канал)")
@@ -102,6 +112,20 @@ class CommandHandler:
         except Exception as e:                       # noqa: BLE001
             log.exception("Ошибка обработки %s", intent)
             self.client.send_message(inc.room_id, f"[ERR] {type(e).__name__}: {e}")
+
+    def _ai_parse(self, text: str) -> Optional[dict]:
+        """Фолбэк-разбор через LLM (аналог nl_query в Assistant)."""
+        if not SETTINGS.llm_enabled:
+            return None
+        try:
+            parsed = ai_parser.parse(text)
+        except Exception:                            # noqa: BLE001
+            log.exception("Ошибка AI-разбора")
+            return None
+        if parsed:
+            log.info("Разбор (AI): intent=%s params=%s",
+                     parsed["intent"], parsed["params"])
+        return parsed
 
     @staticmethod
     def _strip_mention(text: str) -> str:
@@ -134,6 +158,10 @@ class CommandHandler:
         log.info("Выбор %d из %d (комната %s)", idx + 1, len(options), room_id)
         if pend["kind"] == "msk":
             self._msk_flow(room_id, options[idx], pend.get("params") or {})
+        elif pend["kind"] == "stat_measure":
+            stat_params = dict(pend.get("params") or {})
+            stat_params["measure_id"] = options[idx]
+            self._do_stat(room_id, stat_params)
         else:
             self._measure_flow(room_id, pend["msk"], options[idx],
                                pend.get("params") or {})
@@ -209,6 +237,34 @@ class CommandHandler:
     # ------------------------------------------------------------ intents
     def _do_help(self, room_id: str, params: dict) -> None:
         self.client.send_message(room_id, HELP_TEXT)
+
+    def _do_stat(self, room_id: str, params: dict) -> None:
+        res = stats_service.compute_stats(
+            msk=params.get("msk"),
+            numbers=params.get("numbers"),
+            measure_id=params.get("measure_id"),
+            field=params.get("field"),
+            spc=params.get("spc"))
+        if res.get("choose_measures"):
+            measures = res["choose_measures"]
+            lines = [f"МСК {res.get('msk') or '—'}: замеров "
+                     f"{len(measures)}. Укажите номер замера:"]
+            for i, mm in enumerate(measures, 1):
+                lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
+                             f" | {mm['date'] or '—'} | записей {mm['count']}")
+            self.client.send_long(room_id, "\n".join(lines))
+            self._pending[room_id] = {
+                "kind": "stat_measure",
+                "options": [mm["measure_id"] for mm in measures],
+                "params": {k: v for k, v in params.items()
+                           if k not in ("measure_id", "spc")}}
+            log.info("Статистика МСК %s: %d замеров → ожидание выбора",
+                     res.get("msk"), len(measures))
+            return
+        if res.get("error"):
+            self.client.send_long(room_id, self._error_text(res))
+            return
+        self.client.send_long(room_id, stats_service.format_stats_message(res))
 
     def _do_spec_list(self, room_id: str, params: dict) -> None:
         res = spec_service.list_specs(params.get("search") or "")
