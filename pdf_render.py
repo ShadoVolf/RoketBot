@@ -514,6 +514,145 @@ def tchx_pdf(data: dict, out_path: str) -> str:
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# График плотности распределения (гистограмма + гауссово KDE)
+# ---------------------------------------------------------------------------
+def density_chart_png(data: dict) -> str:
+    """
+    Плотность распределения значений параметра -> PNG (matplotlib Agg).
+    data: {values: [...], title, xlabel, norm_min, norm_max, mean, stdev}.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    values = np.asarray(
+        [v for v in data.get("values") or []
+         if isinstance(v, (int, float))], dtype=float)
+    if values.size < 5:
+        raise ValueError("слишком мало значений для плотности распределения")
+
+    sd = float(np.std(values, ddof=1)) if values.size > 1 else 0.0
+    span = float(values.max() - values.min()) or (sd or 1.0)
+    lo, hi = float(values.min()) - 0.1 * span, float(values.max()) + 0.1 * span
+    grid = np.linspace(lo, hi, 300)
+
+    dens = None
+    h = 1.06 * sd * values.size ** (-1 / 5) if sd > 0 else 0.0
+    if h > 0:
+        dens = np.exp(-0.5 * ((grid[:, None] - values[None, :]) / h) ** 2) \
+            .sum(axis=1) / (values.size * h * np.sqrt(2 * np.pi))
+
+    fig, ax = plt.subplots(figsize=(9, 6), dpi=150)
+    bins = max(10, min(40, int(np.ceil(np.sqrt(values.size)))))
+    ax.hist(values, bins=bins, density=True, alpha=0.55,
+            color="tab:blue", edgecolor="white", label="выборка")
+    if dens is not None:
+        ax.plot(grid, dens, color="tab:red", linewidth=1.8,
+                label="плотность (KDE)")
+    for label, key, color in (("Мин", "norm_min", "tab:orange"),
+                              ("Макс", "norm_max", "tab:orange")):
+        v = data.get(key)
+        if isinstance(v, (int, float)) and lo <= float(v) <= hi:
+            ax.axvline(float(v), color=color, linestyle="--", linewidth=1.2,
+                       label=f"норма {label}: {v:g}")
+    ax.grid(True, alpha=0.3)
+    ax.set_xlabel(data.get("xlabel") or "")
+    ax.set_ylabel("Плотность")
+    ax.set_title(data.get("title") or "")
+    handles, labels = ax.get_legend_handles_labels()
+    if labels:
+        ax.legend(fontsize=8, loc="best")
+    fig.tight_layout()
+    fd, path = tempfile.mkstemp(prefix="rcbot_density_", suffix=".png")
+    os.close(fd)
+    fig.savefig(path)
+    plt.close(fig)
+    return path
+
+
+def stats_pdf(res: dict, out_path: str) -> str:
+    """PDF-отчёт по статистике: реквизиты, таблица, графики плотности."""
+    reg, bold = _register_fonts()
+    doc = SimpleDocTemplate(
+        out_path, pagesize=A4,
+        leftMargin=12 * mm, rightMargin=12 * mm,
+        topMargin=12 * mm, bottomMargin=14 * mm,
+        title="Статистика измерений")
+    title, head, cell, cell_b = _styles()
+
+    info = []
+    if res.get("rtype"):
+        info.append(("Тип резонаторов", res["rtype"]))
+    if res.get("msk"):
+        info.append(("МСК", res["msk"]))
+    from stats_service import format_period
+    period = format_period(res.get("period_from"), res.get("period_to"))
+    if period:
+        info.append(("Период", period))
+    info.append(("Всего записей (ПСИ)", str(res.get("records") or 0)))
+    story = _header_block(head, "Статистика измерений (ПСИ)", info)
+
+    for sec in res.get("sections") or []:
+        story.append(Paragraph(
+            f"Спецификация {sec.get('spc') or '—'}"
+            + (f" — замер {sec['measure_id']}" if sec.get("measure_id") else ""),
+            head))
+        story.append(Paragraph(
+            f"Записей: {sec.get('records')} (годных {sec.get('good')}, "
+            f"брак {sec.get('bad')})", cell))
+        story.append(Spacer(1, 2 * mm))
+        data = [[Paragraph(f"<b>{h}</b>", cell_b) for h in
+                 ("Параметр", "N", "Мин", "Макс", "Среднее", "Медиана",
+                  "СтОткл", "Вне норм", "Выбросы IQR")]]
+        for param in sec.get("order") or []:
+            s = sec["stats"][param]
+            data.append([
+                Paragraph(str(param), cell),
+                Paragraph(str(s["n"]), cell),
+                Paragraph(_fmt(s["min"], None), cell),
+                Paragraph(_fmt(s["max"], None), cell),
+                Paragraph(_fmt(s["mean"], None), cell),
+                Paragraph(_fmt(s["median"], None), cell),
+                Paragraph(_fmt(s["stdev"], None), cell),
+                Paragraph(str(s["out_norm"]), cell),
+                Paragraph(", ".join(_fmt(v, None)
+                                     for v in s["outliers"][:10]) or "—", cell),
+            ])
+        t = Table(data, repeatRows=1,
+                  colWidths=[doc.width * w for w in
+                             (0.16, 0.06, 0.10, 0.10, 0.11, 0.11,
+                              0.10, 0.09, 0.17)])
+        t.setStyle(_table_style(len(data)))
+        story += [t, Spacer(1, 4 * mm)]
+
+        for param in sec.get("order") or []:
+            s = sec["stats"][param]
+            if len(s.get("values") or []) < 5:
+                continue
+            try:
+                png = density_chart_png({
+                    "values": s["values"],
+                    "title": f"Плотность распределения — {param}",
+                    "xlabel": param,
+                    "norm_min": s.get("norm_min"),
+                    "norm_max": s.get("norm_max"),
+                })
+                img = Image(png, width=doc.width * 0.8,
+                            height=doc.width * 0.8 * 6 / 9)
+                img.hAlign = "CENTER"
+                story += [img, Spacer(1, 3 * mm)]
+            except Exception:
+                log.exception("График плотности %s/%s", sec.get("spc"), param)
+
+    for note in res.get("notes") or []:
+        story.append(Paragraph(str(note), cell))
+    story += [Spacer(1, 4 * mm), _footer_note(cell)]
+    doc.build(story)
+    return out_path
+
+
 def make_filename(prefix: str, key: str) -> str:
     """reports/<prefix>_<key>_<YYYYmmdd_HHMMSS>.pdf"""
     safe = "".join(c for c in key if c.isalnum() or c in "-._")[:60] or "x"

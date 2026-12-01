@@ -54,6 +54,13 @@ def _get_int(name: str, default: int) -> int:
         return default
 
 
+def _get_float(name: str, default: float) -> float:
+    try:
+        return float(_get(name, str(default)).replace(",", "."))
+    except ValueError:
+        return default
+
+
 @dataclass(frozen=True)
 class Settings:
     # --- Rocket.Chat -------------------------------------------------------
@@ -86,10 +93,24 @@ class Settings:
 
     # --- Схема данных (при несовпадении имён таблиц правится здесь/в .env) --
     psidata_table: str = _get("DB_PSIDATA_TABLE", "psidata")
+    psidata_temp_table: str = _get("DB_PSIDATA_TEMP_TABLE", "psidatatemp")
+    # алиас, используемый protocol_service.load_temperatures
+    psidatatemp_table: str = psidata_temp_table
     spec_table: str = _get("DB_SPEC_TABLE", "specification")
     spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
     psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
     protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
+
+    # --- LLM: AI-разбор команд (как модуль Assistant в DashBoard_New) ---------
+    # OpenAI-совместимый API (LM Studio). false = только детерминированный парсер.
+    llm_enabled: bool = _get("LLM_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    llm_base_url: str = _get("LLM_BASE_URL", "http://172.16.36.76:1234")
+    llm_model: str = _get("LLM_MODEL", "google/gemma-4-e4b-it")
+    llm_api_key: str = _get("LLM_API_KEY")
+    llm_timeout: float = _get_float("LLM_TIMEOUT", 60.0)
+    llm_temperature: float = _get_float("LLM_TEMPERATURE", 0.2)
+    llm_max_tokens: int = _get_int("LLM_MAX_TOKENS", 512)
 
     # --- Прочее -------------------------------------------------------------
     reports_dir: Path = Path(_get("BOT_REPORTS_DIR", str(_BASE_DIR / "reports")))

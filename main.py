@@ -60,6 +60,17 @@ def _check() -> int:
     print(f"Папка отчётов PDF: {SETTINGS.reports_dir}")
     print("Шрифты:", "ок" if __import__("pdf_render")._register_fonts()[0]
           not in (None, "Helvetica") else "не найден шрифт с кириллицей (см. README)")
+
+    if SETTINGS.llm_enabled:
+        import llm_client
+        print(f"LLM (AI-разбор команд): {SETTINGS.llm_base_url} "
+              f"({SETTINGS.llm_model})")
+        ok_llm, info = llm_client.check_available()
+        # без LLM бот продолжает работать на детерминированном парсере
+        print(f"  {'OK' if ok_llm else 'WARN'}: {info}")
+    else:
+        print("LLM (AI-разбор команд): отключён (LLM_ENABLED=false) — "
+              "только детерминированный парсер")
     return 0 if ok else 1
 
 
