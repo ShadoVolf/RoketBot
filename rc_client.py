@@ -18,7 +18,9 @@
 """
 from __future__ import annotations
 
+import json
 import logging
+import mimetypes
 import os
 from collections import deque
 from dataclasses import dataclass
@@ -236,11 +238,21 @@ class RocketChatClient:
         raise last_err
 
     def _upload_media(self, room_id: str, file_path: str, message: str) -> None:
-        """Rocket.Chat 6.10+/8.x: rooms.media -> rooms.mediaConfirm."""
+        """Rocket.Chat 6.10+/8.x: rooms.media -> rooms.mediaConfirm.
+
+        Тип и имя передаём явно (Content-Type части + метаданные в `content`,
+        финальное имя — `fileName` в mediaConfirm): иначе RC сохраняет файл
+        как text/plain и при скачивании добавляет «.txt».
+        """
+        name = os.path.basename(file_path)
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        meta = {"name": name, "type": mime,
+                "size": os.path.getsize(file_path)}
         with open(file_path, "rb") as fh:
             resp = self.session.post(
                 f"{self.base_url}/api/v1/rooms.media/{room_id}",
-                files={"file": (os.path.basename(file_path), fh)},
+                files={"file": (name, fh, mime)},
+                data={"content": json.dumps(meta)},
                 timeout=120)
         try:
             data = resp.json()
@@ -254,7 +266,8 @@ class RocketChatClient:
             raise RocketChatError(f"rooms.media: нет file._id: {data}")
         resp = self.session.post(
             f"{self.base_url}/api/v1/rooms.mediaConfirm/{room_id}/{file_id}",
-            json={"msg": message} if message else {},
+            json={**({"msg": message} if message else {}),
+                  "fileName": name},
             timeout=120)
         try:
             data = resp.json()
