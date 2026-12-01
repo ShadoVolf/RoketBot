@@ -35,8 +35,8 @@ def search_protocols(msk: Optional[str] = None,
     try:
         cond, params = [], {"limit": limit}
         if msk:
-            cond.append("p.`MSK` = :msk")
-            params["msk"] = msk
+            cond.append("p.`MSK` LIKE :msk")
+            params["msk"] = f"%{msk}%"
         if spc:
             cond.append("p.`Spc` = :spc")
             params["spc"] = spc
@@ -77,6 +77,85 @@ def search_protocols(msk: Optional[str] = None,
             }
             for r in rows[:limit]
         ],
+    }
+
+
+def search_msk_variants(partial: str, limit: int = 20) -> list[str]:
+    """
+    Подстрочный поиск МСК в psidata — как search_archive_msk в Archive_View:
+    «426-770» найдёт «25-426-770», «426-770*» и т.п.
+    """
+    partial = (partial or "").strip()
+    if not partial:
+        return []
+    try:
+        rows = db.fetchall(
+            f"SELECT DISTINCT `MSK` FROM `{SETTINGS.psidata_table}` "
+            "WHERE `MSK` IS NOT NULL AND `MSK` LIKE :pat "
+            "ORDER BY `MSK` LIMIT :limit",
+            {"pat": f"%{partial}%", "limit": limit})
+    except Exception as e:
+        log.warning("Поиск МСК %r: %s", partial, e)
+        return []
+    return [str(r.get("MSK") or "").strip() for r in rows
+            if str(r.get("MSK") or "").strip()]
+
+
+def measurements_for_msk(msk: str, limit: int = 30) -> list[dict]:
+    """
+    Замеры (Measure_ID) для точного МСК — как загрузка после выбора МСК
+    в Archive_View. Записи без Measure_ID попадают в группу «все записи».
+    """
+    try:
+        rows = db.fetchall(
+            f"SELECT COALESCE(`Measure_ID`, 0) AS `MID`,"
+            f"       MIN(`Spc`) AS `Spc`, MAX(`Date`) AS `Date`,"
+            f"       COUNT(*) AS `Rows`"
+            f" FROM `{SETTINGS.psidata_table}`"
+            f" WHERE `MSK` = :msk"
+            f" GROUP BY COALESCE(`Measure_ID`, 0)"
+            f" ORDER BY `MID` LIMIT :limit",
+            {"msk": msk, "limit": limit})
+    except Exception as e:
+        log.warning("Замеры МСК %r: %s", msk, e)
+        return []
+    return [{
+        "measure_id": int(r.get("MID") or 0) or None,
+        "msk": msk,
+        "spc": str(r.get("Spc") or ""),
+        "date": str(r.get("Date") or "")[:16],
+        "count": int(r.get("Rows") or 0),
+    } for r in rows]
+
+
+def measure_summary(msk: str, measure_id: Optional[int] = None) -> dict:
+    """Реквизиты замера: МСК, спецификация, дата, статусы, номера."""
+    try:
+        cond, params = ["`MSK` = :msk"], {"msk": msk}
+        if measure_id:
+            cond.append("COALESCE(`Measure_ID`, 0) = :mid")
+            params["mid"] = int(measure_id)
+        rows = db.fetchall(
+            f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
+            + " AND ".join(cond) + " ORDER BY `N`", params)
+    except Exception as e:
+        return db.db_error(e)
+    if not rows:
+        return {"error": f"В psidata нет записей для МСК {msk}"
+                         + (f" (замер {measure_id})" if measure_id else "")}
+    good = sum(1 for r in rows
+               if str(r.get("Status2") or "").strip().lower() == "good")
+    numbers = [str(r.get("N") or "").strip() for r in rows]
+    return {
+        "msk": msk,
+        "measure_id": measure_id,
+        "spc": str(rows[0].get("Spc") or ""),
+        "date": str(rows[0].get("Date") or "")[:16],
+        "count": len(rows),
+        "good": good,
+        "bad": len(rows) - good,
+        "numbers": [n for n in numbers if n],
+        "protocol_n": None,
     }
 
 
@@ -126,6 +205,7 @@ def get_protocol_info(pid: int) -> dict:
 def collect_measurements(msk: Optional[str] = None,
                          numbers: Optional[list[str]] = None,
                          spc: Optional[str] = None,
+                         measure_id: Optional[int] = None,
                          max_numbers: int = 40) -> dict:
     """Данные для PDF протокола: заголовок + нормы + измерения по номерам."""
     if not msk and not numbers:
@@ -139,6 +219,9 @@ def collect_measurements(msk: Optional[str] = None,
         if spc:
             cond.append("`Spc` = :spc")
             params["spc"] = spc
+        if measure_id:
+            cond.append("COALESCE(`Measure_ID`, 0) = :mid")
+            params["mid"] = int(measure_id)
         if numbers:
             ph = ", ".join(f":n{i}" for i in range(len(numbers)))
             cond.append(f"UPPER(TRIM(`N`)) IN ({ph})")
@@ -148,6 +231,21 @@ def collect_measurements(msk: Optional[str] = None,
             f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
             + " AND ".join(cond) + " ORDER BY `N`",
             params)
+        if msk and not rows and not numbers:
+            # точный МСК не нашёлся — подстрочный поиск, как в Archive_View
+            variants = search_msk_variants(msk)
+            if len(variants) > 1:
+                return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
+                        "msk_variants": variants,
+                        "hint": "Укажите МСК точнее, например: "
+                                f"«протокол pdf мск {variants[0]}»"}
+            if variants:
+                msk = variants[0]
+                params["msk"] = msk
+                rows = db.fetchall(
+                    f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
+                    + " AND ".join(cond) + " ORDER BY `N`",
+                    params)
     except Exception as e:
         return db.db_error(e)
     if not rows:
@@ -244,6 +342,27 @@ def format_protocol_info(info: dict) -> str:
         + (f"\nНомера: {', '.join(info['numbers'][:15])}"
            + ("…" if len(info["numbers"]) > 15 else "") if info.get("numbers") else "")
     )
+
+
+def format_measure_summary(s: dict) -> str:
+    if s.get("error"):
+        return f"[ERR] {s['error']}"
+    head = (f"*Замер МСК {s['msk']}*"
+            + (f" (ID {s['measure_id']})" if s.get("measure_id") else ""))
+    lines = [
+        head,
+        f"Спецификация: {s.get('spc') or '—'} | Дата: {s.get('date') or '—'}",
+        f"Записей: {s.get('count', 0)} | Годных: {s.get('good', 0)}"
+        f" | Брак: {s.get('bad', 0)}",
+    ]
+    if s.get("protocol_n"):
+        lines.append(f"Сохранённый протокол: №{s['protocol_n']}")
+    nums = s.get("numbers") or []
+    if nums:
+        lines.append("Номера: " + ", ".join(nums[:20])
+                     + ("…" if len(nums) > 20 else ""))
+    lines.append(f"PDF: «протокол pdf мск {s['msk']}»")
+    return "\n".join(lines)
 
 
 def format_search_result(res: dict) -> str:

@@ -24,8 +24,9 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `температурные интервалы РК507-98.415М-220` — интервалы спецификации
   • `интервал -30...60 step 5` — профиль интервала со всеми точками
   • `список интервалов [текст]` — какие температурные профили есть
-  • `протоколы мск 456` — сохранённые протоколы по МСК
+  • `протоколы мск 426-770` — поиск по части номера МСК
   • `протокол ID 42` — реквизиты протокола
+  • если МСК или замеров несколько — бот выведет список, ответьте номером («отмена» — сброс)
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
@@ -47,6 +48,7 @@ class CommandHandler:
         # анти-цикл/дубли: каждое сообщение обрабатываем ровно один раз
         self._seen_order: deque[str] = deque()
         self._seen_ids: set[str] = set()
+        self._pending: dict[str, dict] = {}
 
     def _mark_seen(self, msg_id: str) -> bool:
         """True — сообщение ранее не обрабатывалось (и теперь помечено)."""
@@ -69,6 +71,8 @@ class CommandHandler:
         text = self._strip_mention(inc.text)
         log.info("Разбор запроса от @%s в %s: %r",
                  inc.username, inc.room_name or inc.room_type, text)
+        if self._consume_pending(inc.room_id, text):
+            return
         try:
             parsed = parse(text)
         except Exception:                            # noqa: BLE001
@@ -92,6 +96,101 @@ class CommandHandler:
     @staticmethod
     def _strip_mention(text: str) -> str:
         return re.sub(rf"@\S+\s*", "", text or "", count=1).strip()
+
+    # ------------------------------------------------- выбор из списка
+    _CANCEL_RE = re.compile(r"^(?:отмена|cancel|стоп)\s*$", re.I)
+
+    def _consume_pending(self, room_id: str, text: str) -> bool:
+        """Обработать ответ-выбор («1», «отмена») для активного списка."""
+        pend = self._pending.get(room_id)
+        if not pend:
+            return False
+        low = (text or "").strip().lower()
+        if self._CANCEL_RE.match(low):
+            del self._pending[room_id]
+            log.info("Выбор отменён (комната %s)", room_id)
+            self.client.send_message(room_id, "Выбор отменён.")
+            return True
+        m = re.fullmatch(r"\d{1,3}", low)
+        if not m:
+            return False
+        options = pend["options"]
+        idx = int(m.group(0)) - 1
+        if not 0 <= idx < len(options):
+            self.client.send_message(
+                room_id, f"Укажите номер 1–{len(options)} или «отмена».")
+            return True
+        del self._pending[room_id]
+        log.info("Выбор %d из %d (комната %s)", idx + 1, len(options), room_id)
+        if pend["kind"] == "msk":
+            self._msk_flow(room_id, options[idx], pend.get("params") or {})
+        else:
+            self._measure_flow(room_id, pend["msk"], options[idx],
+                               pend.get("params") or {})
+        return True
+
+    def _resolve_msk(self, room_id: str, params: dict) -> None:
+        """Поиск МСК по подстроке в psidata (как search_archive_msk в Archive_View)."""
+        msk = params.get("msk") or ""
+        variants = protocol_service.search_msk_variants(msk)
+        if not variants:
+            log.info("МСК %r: подстрочных совпадений в psidata нет", msk)
+            res = protocol_service.search_protocols(
+                msk=msk, numbers=params.get("numbers"),
+                psi_type=params.get("psi_type"))
+            self.client.send_long(room_id, protocol_service.format_search_result(res))
+            return
+        if len(variants) > 1:
+            lines = [f"По «{msk}» найдено МСК: {len(variants)}. Укажите номер:"]
+            for i, v in enumerate(variants, 1):
+                lines.append(f"  {i}. {v}")
+            self.client.send_long(room_id, "\n".join(lines))
+            self._pending[room_id] = {"kind": "msk", "options": variants,
+                                      "params": params}
+            log.info("МСК по %r: %d шт → ожидание выбора", msk, len(variants))
+            return
+        self._msk_flow(room_id, variants[0], params)
+
+    def _msk_flow(self, room_id: str, msk: str, params: dict) -> None:
+        """Точный МСК найден: один замер — сразу, несколько — список на выбор."""
+        measures = protocol_service.measurements_for_msk(msk)
+        if not measures:
+            self.client.send_message(
+                room_id, f"[ERR] В psidata нет записей для МСК {msk}")
+            return
+        if len(measures) > 1 and not params.get("numbers"):
+            lines = [f"МСК {msk}: замеров {len(measures)}. Укажите номер замера:"]
+            for i, mm in enumerate(measures, 1):
+                lines.append(
+                    f"  {i}. ID {mm['measure_id'] or '—'}"
+                    f" | {mm['date'] or '—'} | записей {mm['count']}"
+                    f" | Спец {mm['spc'] or '—'}")
+            self.client.send_long(room_id, "\n".join(lines))
+            self._pending[room_id] = {
+                "kind": "measure", "msk": msk,
+                "options": [mm["measure_id"] for mm in measures],
+                "params": params}
+            log.info("МСК %s: %d замеров → ожидание выбора", msk, len(measures))
+            return
+        self._measure_flow(room_id, msk, measures[0]["measure_id"], params)
+
+    def _measure_flow(self, room_id: str, msk: str, measure_id,
+                      params: dict) -> None:
+        if params.get("pdf"):
+            self._protocol_pdf(room_id, msk=msk, numbers=params.get("numbers"),
+                               measure_id=measure_id)
+            return
+        summary = protocol_service.measure_summary(msk, measure_id)
+        if not summary.get("error") and not summary.get("protocol_n"):
+            try:
+                prot = protocol_service.search_protocols(msk=msk, limit=1)
+                if prot.get("protocols"):
+                    summary["protocol_n"] = \
+                        prot["protocols"][0].get("protokol_n")
+            except Exception:                          # noqa: BLE001
+                pass
+        self.client.send_long(
+            room_id, protocol_service.format_measure_summary(summary))
 
     # ------------------------------------------------------------ intents
     def _do_help(self, room_id: str, params: dict) -> None:
@@ -148,9 +247,13 @@ class CommandHandler:
         self.client.send_long(room_id, interval_service.format_profiles_list(res))
 
     def _do_protocol_search(self, room_id: str, params: dict) -> None:
-        if params.get("protokol_id") and not params.get("msk"):
+        if (params.get("protokol_id") and not params.get("msk")
+                and not params.get("numbers")):
             info = protocol_service.get_protocol_info(int(params["protokol_id"]))
             self.client.send_long(room_id, protocol_service.format_protocol_info(info))
+            return
+        if params.get("msk") and not params.get("numbers"):
+            self._resolve_msk(room_id, params)
             return
         res = protocol_service.search_protocols(
             msk=params.get("msk"),
@@ -176,7 +279,14 @@ class CommandHandler:
             msk = info.get("msk")
             numbers = info.get("numbers") or None
 
-        data = protocol_service.collect_measurements(msk=msk, numbers=numbers)
+        if msk and not numbers:
+            self._resolve_msk(room_id, {**params, "msk": msk, "pdf": True})
+            return
+        self._protocol_pdf(room_id, msk=msk, numbers=numbers, measure_id=None)
+
+    def _protocol_pdf(self, room_id: str, msk, numbers, measure_id) -> None:
+        data = protocol_service.collect_measurements(
+            msk=msk, numbers=numbers, measure_id=measure_id)
         if data.get("error"):
             self.client.send_long(room_id, self._error_text(data))
             return
@@ -198,4 +308,8 @@ class CommandHandler:
         if candidates:
             shown = ", ".join(str(c) for c in candidates[:10])
             msg += f"\n  Варианты: {shown}"
+        variants = res.get("msk_variants") or []
+        if variants:
+            shown = ", ".join(str(v) for v in variants[:10])
+            msg += f"\n  Варианты МСК: {shown}"
         return msg
