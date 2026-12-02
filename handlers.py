@@ -1,4 +1,4 @@
-"""Маршрутизация: разбор запроса -> сервисы -> ответ в чат (текст или PDF)."""
+successfully downloaded text file (SHA: f6a4f120b97569f7277070cbcbaa767bb71b3327)"""Маршрутизация: разбор запроса -> сервисы -> ответ в чат (текст или PDF)."""
 from __future__ import annotations
 
 import logging
@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 
 HELP_TEXT = """*RocketBot* — ассистент по спецификациям и протоколам.
 
-Команды (работают в личном чате с ботом; в каналах — с упоминанием):
+Команды (работают только в личном чате с ботом; в каналах бот не отвечает):
   • `спецификация РК507-98.415М-220` — таблица норм спецификации
   • `рк507-98.415м-220` — то же, достаточно кода
   • `спецификация pdf РК507-98.415М-220` — таблица + PDF в чат
@@ -101,11 +101,8 @@ class CommandHandler:
         if parsed is None:
             parsed = self._ai_parse(text)
         if parsed is None:
-            log.info("Разбор: не распознано → %s",
-                     "сообщение об ошибке" if inc.room_type == "dm"
-                     else "без ответа (канал)")
-            if inc.room_type == "dm":
-                self.client.send_message(inc.room_id, ERROR_TEXT)
+            log.info("Разбор: не распознано → сообщение об ошибке")
+            self.client.send_message(inc.room_id, ERROR_TEXT)
             return
         intent, params = parsed["intent"], parsed["params"]
         log.info("Разбор: intent=%s params=%s", intent, params)
@@ -510,17 +507,19 @@ class CommandHandler:
     # ---------------------------------------------------------------- misc
     def _send_file(self, room_id: str, path: str, message: str = "") -> None:
         """Загрузка файла; если не проходит — страницами-картинками."""
+        upload_err = ""
         try:
             self.client.upload_file(room_id, path, message=message)
             return
         except RocketChatError as e:
+            upload_err = str(e)
             log.warning("Загрузка %s не удалась: %s — пробую страницами",
                         os.path.basename(path), e)
         pages = pdf_render.pdf_pages_png(path)
         if not pages:
             self.client.send_message(
                 room_id,
-                f"[ERR] Файл отправить не удалось: {e}\n"
+                f"[ERR] Файл отправить не удалось: {upload_err}\n"
                 "Для запасной отправки страницами-картинками установите "
                 "PyMuPDF: pip install pymupdf")
             return

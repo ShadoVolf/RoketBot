@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+successfully downloaded text file (SHA: c83ff0690ff15f578c5f741091babc991d5d1c11)#!/usr/bin/env python3
 """RocketBot — отдельный сервер бота для Rocket.Chat.
 
 Реализует часть функционала ассистента DashBoard_New (модуль Assistant):
@@ -87,10 +87,9 @@ def run() -> None:
         try:
             client.send_to_channel(SETTINGS.startup_channel,
                                    "✅ RocketBot запущен и готов к работе.\n"
-                                   "В этом канале отвечаю на упоминание: "
-                                   f"@{SETTINGS.rc_bot_user} <команда>. "
-                                   "В личном чате — просто пишите команду "
-                                   "(help — справка).")
+                                   "Команды принимаю только в личных сообщениях: "
+                                   "пишите мне в ЛС (help — справка). "
+                                   "В этот канал пишу только статусы и оповещения.")
             log.info("Сообщение о готовности отправлено в #%s",
                      SETTINGS.startup_channel)
         except RocketChatError as e:

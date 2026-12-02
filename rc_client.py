@@ -1,19 +1,19 @@
-"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
+successfully downloaded text file (SHA: 706c8f11d5647ca565665aa5bf10b7cb44c3f779)"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
 
 Зачем свой клиент:
   * нужен upload файлов (PDF в чат) — библиотека RocketChatBot этого не умеет;
   * polling вместо DDP-сокета — меньше зависимостей, проще деплой отдельным
     сервером (systemd/docker), устойчивее к разрывам соединения.
 
+Входящие сообщения бот читает ТОЛЬКО в личных чатах (im.list/im.history).
+Каналы и приватные группы не опрашиваются: на сообщения в них бот не
+реагирует. Запись в каналы сохранена (статусы, оповещения, файлы).
+
 Используемые endpoints:
   POST /api/v1/login
   GET  /api/v1/im.list                       — личные чаты бота
   GET  /api/v1/im.history                    — история личных чатов
-  GET  /api/v1/channels.list.joined          — публичные каналы бота
-  GET  /api/v1/channels.history
-  GET  /api/v1/groups.list                   — приватные группы бота
-  GET  /api/v1/groups.history
-  POST /api/v1/chat.postMessage              — отправка сообщения
+  POST /api/v1/chat.postMessage              — отправка сообщения (в т.ч. в каналы)
   POST /api/v1/rooms.upload/<room_id>        — отправка файла (PDF)
 """
 from __future__ import annotations
@@ -304,17 +304,16 @@ class RocketChatClient:
 
     # ------------------------------------------------------------------ in
     def poll(self) -> list[Incoming]:
-        """Собрать новые сообщения: личные чаты + заданный канал.
+        """Собрать новые сообщения из личных чатов (ЛС).
 
-        Личка — отвечаем напрямую; канал (RC_STARTUP_CHANNEL) — только на
-        упоминание @bot; приватные группы и прочие каналы не опрашиваются.
+        Каналы и группы не опрашиваются: на сообщения в них бот не
+        реагирует. Каналы используются только для исходящих сообщений
+        (статусы, оповещения, файлы) — send_to_channel / upload_file.
         """
         updates: list[Incoming] = []
         updates += self._poll_dms()
-        updates += self._poll_rooms(
-            "channel", "channels.list.joined", "channels.history")
         if updates:
-            log.info("Опрос: %d новых сообщений", len(updates))
+            log.info("Опрос: %d новых сообщений (ЛС)", len(updates))
         return updates
 
     def _poll_dms(self) -> list[Incoming]:
@@ -341,30 +340,6 @@ class RocketChatClient:
                         out.append(inc)
             except Exception as e:                       # noqa: BLE001
                 log.warning("im-комната %s пропущена: %s", rid, e)
-        return out
-
-    def _poll_rooms(self, room_type: str, list_ep: str, hist_ep: str) -> list[Incoming]:
-        from config import SETTINGS
-        allowed = (SETTINGS.startup_channel or "").strip().lstrip("#").lower()
-        try:
-            data = self._get(list_ep)
-        except RocketChatError as e:
-            log.warning("%s недоступен: %s", list_ep, e)
-            return []
-        key = {"channel": "channels", "group": "groups"}[room_type]
-        out: list[Incoming] = []
-        for room in data.get(key) or []:
-            rid, name = room.get("_id"), (room.get("name") or "").lower()
-            # бот отвечает только в заданном канале; приватные группы — никогда
-            if room_type == "group" or not allowed or name != allowed:
-                continue
-            try:
-                for msg in self._fetch_history(hist_ep, rid):
-                    inc = self._to_incoming(msg, room_type, rid, name)
-                    if inc:
-                        out.append(inc)
-            except Exception as e:                       # noqa: BLE001
-                log.warning("%s %s пропущена: %s", room_type, rid, e)
         return out
 
     def send_to_channel(self, channel: str, text: str) -> None:
@@ -415,14 +390,7 @@ class RocketChatClient:
                      "с ранее отправленным ботом: %s",
                      place, username, msg_id, self._preview(text))
             return None
-        mentioned = any(
-            m.get("username") == self.bot_username
-            for m in msg.get("mentions") or []
-        ) or text.lower().startswith(f"@{self.bot_username.lower()}")
-        # в каналах отвечаем только на упоминание @bot
-        if room_type != "dm" and not mentioned:
-            _skip("канал без упоминания")
-            return None
+        # каналы не опрашиваются — сюда попадают только личные чаты (dm)
         log.info("Входящее %s @%s (id=%s): %s",
                  place, username, msg_id, self._preview(text))
         return Incoming(
@@ -433,7 +401,7 @@ class RocketChatClient:
             username=username,
             text=text,
             ts=_ts_str(msg),
-            mentioned_bot=mentioned,
+            mentioned_bot=False,
             msg_id=msg_id,
         )
 
