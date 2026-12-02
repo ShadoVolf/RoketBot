@@ -1,4 +1,3 @@
-successfully downloaded text file (SHA: c83ff0690ff15f578c5f741091babc991d5d1c11)#!/usr/bin/env python3
 """RocketBot — отдельный сервер бота для Rocket.Chat.
 
 Реализует часть функционала ассистента DashBoard_New (модуль Assistant):
