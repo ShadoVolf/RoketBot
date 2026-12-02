@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: 706c8f11d5647ca565665aa5bf10b7cb44c3f779)"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
+"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
 
 Зачем свой клиент:
   * нужен upload файлов (PDF в чат) — библиотека RocketChatBot этого не умеет;

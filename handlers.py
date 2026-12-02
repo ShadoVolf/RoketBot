@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: f6a4f120b97569f7277070cbcbaa767bb71b3327)"""Маршрутизация: разбор запроса -> сервисы -> ответ в чат (текст или PDF)."""
+"""Маршрутизация: разбор запроса -> сервисы -> ответ в чат (текст или PDF)."""
 from __future__ import annotations
 
 import logging
