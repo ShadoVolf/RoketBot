@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: c97206d292dc4169d8912b6df79b08938e8c51fb)"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
+successfully downloaded text file (SHA: b42826dd308a572748a7e4d3c83ed5bb1a3614b1)successfully downloaded text file (SHA: c97206d292dc4169d8912b6df79b08938e8c51fb)"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
 
 Зачем свой клиент:
   * нужен upload файлов (PDF в чат) — библиотека RocketChatBot этого не умеет;
@@ -88,8 +88,6 @@ class RocketChatClient:
         self._own_ids: set[str] = set()
         self._own_texts: set[str] = set()
         self._own_queue: deque[tuple[str, str]] = deque()
-        # удачный способ загрузки файлов (начинаем с него в следующий раз)
-        self._upload_ok: Optional[str] = None
 
     @staticmethod
     def _preview(text: Optional[str], limit: int = 160) -> str:
@@ -209,34 +207,9 @@ class RocketChatClient:
         if buf:
             self.send_message(room_id, "\n".join(buf))
 
-    # у части серверов/прокси rooms.upload отдаёт 404 для лички — пробуем
-    # типовые эндпоинты загрузки по цепочке; в RC 8.x legacy upload-эндпоинты
-    # удалены — остаётся двухшаговый rooms.media (+ rooms.mediaConfirm)
-    _UPLOAD_ENDPOINTS = ("rooms.upload", "im.upload",
-                         "channels.upload", "groups.upload")
-
     def upload_file(self, room_id: str, file_path: str, message: str = "") -> None:
-        """Загрузка файла в чат (PDF и т.п.) с перебором способов при 404."""
-        chain = list(self._UPLOAD_ENDPOINTS) + ["rooms.media"]
-        if self._upload_ok and self._upload_ok in chain:
-            chain = [self._upload_ok] + [e for e in chain if e != self._upload_ok]
-        last_err: Optional[RocketChatError] = None
-        for ep in chain:
-            try:
-                if ep == "rooms.media":
-                    self._upload_media(room_id, file_path, message)
-                else:
-                    self._upload_via(ep, room_id, file_path, message)
-                self._upload_ok = ep
-                return
-            except RocketChatError as e:
-                last_err = e
-                if "HTTP 404" not in str(e):
-                    raise
-                log.info("%s: 404 для комнаты %s — пробую следующий способ",
-                         ep, room_id)
-        assert last_err is not None
-        raise last_err
+        """Загрузка файла в чат: rooms.media + rooms.mediaConfirm (RC 6.10+/8.x)."""
+        self._upload_media(room_id, file_path, message)
 
     def _upload_media(self, room_id: str, file_path: str, message: str) -> None:
         """Rocket.Chat 6.10+/8.x: rooms.media -> rooms.mediaConfirm.
@@ -278,26 +251,6 @@ class RocketChatClient:
         if not data.get("success"):
             raise RocketChatError(
                 f"rooms.mediaConfirm: {data.get('error') or data}")
-        self._remember_own((data.get("message") or {}).get("_id"), message)
-        log.info("Ответ → %s: файл %s (%d байт): %s",
-                 room_id, os.path.basename(file_path),
-                 os.path.getsize(file_path), self._preview(message))
-
-    def _upload_via(self, endpoint: str, room_id: str,
-                    file_path: str, message: str) -> None:
-        with open(file_path, "rb") as fh:
-            resp = self.session.post(
-                f"{self.base_url}/api/v1/{endpoint}/{room_id}",
-                data={"msg": message} if message else None,
-                files={"file": (os.path.basename(file_path), fh)},
-                timeout=120)
-        try:
-            data = resp.json()
-        except ValueError as e:
-            raise RocketChatError(
-                f"{endpoint}: HTTP {resp.status_code}: {resp.text[:120]!r}") from e
-        if not data.get("success"):
-            raise RocketChatError(f"{endpoint}: {data.get('error') or data}")
         self._remember_own((data.get("message") or {}).get("_id"), message)
         log.info("Ответ → %s: файл %s (%d байт): %s",
                  room_id, os.path.basename(file_path),
