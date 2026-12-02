@@ -1,4 +1,4 @@
-"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
+successfully downloaded text file (SHA: c97206d292dc4169d8912b6df79b08938e8c51fb)"""Минимальный клиент Rocket.Chat REST API без внешних SDK.
 
 Зачем свой клиент:
   * нужен upload файлов (PDF в чат) — библиотека RocketChatBot этого не умеет;
@@ -14,7 +14,8 @@
   GET  /api/v1/im.list                       — личные чаты бота
   GET  /api/v1/im.history                    — история личных чатов
   POST /api/v1/chat.postMessage              — отправка сообщения (в т.ч. в каналы)
-  POST /api/v1/rooms.upload/<room_id>        — отправка файла (PDF)
+  POST /api/v1/rooms.media/<room_id>         — двухшаговая загрузка файла
+  POST /api/v1/rooms.mediaConfirm/<room_id>/<file_id>
 """
 from __future__ import annotations
 
