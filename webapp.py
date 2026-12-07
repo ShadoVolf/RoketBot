@@ -19,7 +19,16 @@ API (аналог server.ts):
   DELETE /api/errors                  — очистить решённые
   GET/PUT /api/settings               — чтение/сохранение .env (секреты маскируются)
   POST /api/settings/test-db|test-rc|test-llm — проверки подключений
+  POST /api/auth/login                — вход (пользователи MySQL или пароль из .env)
+  POST /api/auth/logout               — выход (сброс сессии)
+  GET  /api/auth/me                   — текущая сессия и режим авторизации
   WS   /ws                            — живые события (логи, статус, телеметрия)
+
+Авторизация: панель «Обзор» и её данные (/api/health, /api/bot/status,
+/api/metrics) открыты всем; остальные /api/* и WebSocket требуют сессию
+(cookie rb_session, см. auth_service.py). При подключённой MySQL вход по
+таблице пользователей (роль «Администратор» или право Rocket_Chat_Bot),
+без БД — по паролю WEB_UI_PASSWORD из .env.
 
 Статика консоли — static/ (без Node-сборки, plain HTML/JS/CSS).
 """
@@ -34,10 +43,11 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import RedirectResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+import auth_service
 import error_log_service
 from bot_manager import BotManager, TELEMETRY_INTERVAL_SEC
 from config import BASE_DIR, SETTINGS
@@ -54,6 +64,7 @@ SECRET_KEYS = (
     "DB_URL",
     "LLM_API_KEY",
     "ALERT_HTTP_TOKEN",
+    "WEB_UI_PASSWORD",
 )
 
 SETTING_KEYS = (
@@ -66,6 +77,11 @@ SETTING_KEYS = (
     "LLM_TIMEOUT", "LLM_TEMPERATURE", "LLM_MAX_TOKENS",
     "BOT_REPORTS_DIR", "BOT_LOG_LEVEL", "BOT_MAX_ROWS_IN_CHAT", "BOT_FONTS_DIR",
     "ALERT_CHANNEL", "ALERT_HTTP_HOST", "ALERT_HTTP_PORT", "ALERT_HTTP_TOKEN",
+    # авторизация веб-консоли (auth_service.py)
+    "WEB_UI_PASSWORD", "WEB_UI_SESSION_HOURS",
+    "DB_AUTH_USERS_TABLE", "DB_AUTH_ROLES_TABLE", "DB_AUTH_ROLES_DATA_TABLE",
+    "DB_AUTH_ADMIN_ROLE", "DB_AUTH_BOT_FEATURE",
+    "DB_AUTH_COL_LOGIN", "DB_AUTH_COL_PASSWORD", "DB_AUTH_COL_ROLE",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -103,6 +119,17 @@ ENV_DEFAULTS: dict[str, str] = {
     "ALERT_HTTP_HOST": "0.0.0.0",
     "ALERT_HTTP_PORT": "8085",
     "ALERT_HTTP_TOKEN": "",
+    # --- авторизация веб-консоли (auth_service.py) ---------------------------
+    "WEB_UI_PASSWORD": "",
+    "WEB_UI_SESSION_HOURS": "12",
+    "DB_AUTH_USERS_TABLE": "пользователи",
+    "DB_AUTH_ROLES_TABLE": "users_roles_id",
+    "DB_AUTH_ROLES_DATA_TABLE": "users_roles_data",
+    "DB_AUTH_ADMIN_ROLE": "Администратор",
+    "DB_AUTH_BOT_FEATURE": "Rocket_Chat_Bot",
+    "DB_AUTH_COL_LOGIN": "",
+    "DB_AUTH_COL_PASSWORD": "",
+    "DB_AUTH_COL_ROLE": "Role",
 }
 
 
@@ -243,6 +270,33 @@ def create_app(manager: BotManager) -> FastAPI:
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
+    # ------------------------------------------------ авторизация (middleware)
+    # Публичные GET-эндпоинты: данные панели «Обзор» (она доступна без входа)
+    # плюс /api/auth/* (сам вход/выход/статус сессии). Всё остальное /api/*
+    # и /ws — только с валидной сессией (cookie rb_session).
+    PUBLIC_GET_API = {
+        "/api/health", "/api/bot/status", "/api/metrics",
+    }
+
+    @app.middleware("http")
+    async def _auth_middleware(request: Request, call_next):
+        path = request.url.path
+        is_public = (
+            path == "/"
+            or path.startswith("/static")
+            or path.startswith("/api/auth")
+            or (request.method == "GET" and path in PUBLIC_GET_API)
+        )
+        if is_public:
+            return await call_next(request)
+        session = auth_service.get_session(
+            request.cookies.get(auth_service.SESSION_COOKIE))
+        if session is None:
+            return JSONResponse({"detail": "Требуется авторизация"},
+                                status_code=401)
+        request.state.auth = session
+        return await call_next(request)
+
     async def _broadcast(event_type: str, payload: Any) -> None:
         for ws in list(_ws_clients):
             try:
@@ -310,6 +364,69 @@ def create_app(manager: BotManager) -> FastAPI:
     @app.get("/", include_in_schema=False)
     async def root():
         return RedirectResponse(url="/static/index.html")
+
+    # ------------------------------------------------------------------ auth
+    @app.get("/api/auth/me")
+    async def auth_me(request: Request):
+        """Состояние сессии; для неавторизованных — режим входа (db/env)."""
+        session = auth_service.get_session(
+            request.cookies.get(auth_service.SESSION_COOKIE))
+        authed = session is not None
+        mode = session["mode"] if authed else auth_service.preferred_mode()
+        return {
+            "authenticated": authed,
+            "username": session["username"] if authed else None,
+            "role": session["role"] if authed else None,
+            "mode": mode,
+            "dbConnected": mode == "db",
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request, payload: dict = Body(default={})):
+        ip = request.client.host if request.client else "unknown"
+        if not auth_service.login_allowed(ip):
+            raise HTTPException(
+                status_code=429,
+                detail="Слишком много попыток входа — подождите минуту")
+        username = str(payload.get("username") or "").strip()[:128]
+        password = str(payload.get("password") or "")
+        result = auth_service.authenticate(username, password)
+        if not result.get("ok"):
+            manager.append_log("WARNING", "web.auth",
+                               f"Неудачная попытка входа ({ip}): "
+                               f"{result.get('error')}")
+            raise HTTPException(
+                status_code=401,
+                detail=result.get("error") or "Неверный логин или пароль")
+        token = auth_service.create_session(
+            result["username"], result.get("role"), result["mode"])
+        manager.append_log("SYSTEM", "web.auth",
+                           f"Вход: {result['username']} "
+                           f"(режим: {result['mode']}, роль: {result.get('role')})")
+        response = JSONResponse({
+            "ok": True,
+            "username": result["username"],
+            "role": result.get("role"),
+            "mode": result["mode"],
+        })
+        response.set_cookie(
+            auth_service.SESSION_COOKIE, token,
+            max_age=auth_service.session_ttl_seconds(),
+            httponly=True, samesite="lax", path="/")
+        return response
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request):
+        token = request.cookies.get(auth_service.SESSION_COOKIE)
+        if token:
+            session = auth_service.get_session(token)
+            if session:
+                manager.append_log("SYSTEM", "web.auth",
+                                   f"Выход: {session['username']}")
+            auth_service.drop_session(token)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(auth_service.SESSION_COOKIE, path="/")
+        return response
 
     # ------------------------------------------------------------- health
     @app.get("/api/health")
@@ -511,11 +628,11 @@ def create_app(manager: BotManager) -> FastAPI:
         return {"ok": True, "requiresRestart": True, **get_masked_settings()}
 
     @app.post("/api/settings/test-db")
-    async def test_db(payload: dict = Body(default={})):
+    async def test_db(payload: dict = Body(default={})): 
         return error_log_service.test_mysql_connection(payload.get("values") or {})
 
     @app.post("/api/settings/test-rc")
-    async def test_rc(payload: dict = Body(default={})):
+    async def test_rc(payload: dict = Body(default={})): 
         raw = get_raw_settings()
         body = payload.get("values") or {}
         rc_url = str(body.get("RC_URL") or raw.get("RC_URL") or "").strip()
@@ -540,7 +657,7 @@ def create_app(manager: BotManager) -> FastAPI:
             }
 
     @app.post("/api/settings/test-llm")
-    async def test_llm(payload: dict = Body(default={})):
+    async def test_llm(payload: dict = Body(default={})): 
         import urllib.request
         raw = get_raw_settings()
         body = payload.get("values") or {}
@@ -570,6 +687,12 @@ def create_app(manager: BotManager) -> FastAPI:
     # ------------------------------------------------------------ websocket
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket):
+        # живые события (логи, статусы, телеметрия) — только авторизованным;
+        # close() до accept() отклоняет handshake с 403
+        if auth_service.get_session(
+                websocket.cookies.get(auth_service.SESSION_COOKIE)) is None:
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         _ws_clients.add(websocket)
         try:
