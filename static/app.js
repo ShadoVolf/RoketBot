@@ -15,6 +15,7 @@ const state = {
   logsLimit: 500,
   metrics: null,
   settings: null,
+  auth: { authenticated: false, username: null, role: null, mode: null },
   ws: null,
   wsAlive: false,
   wsRetries: 0,
@@ -62,6 +63,12 @@ async function api(path, opts) {
   let data = null;
   try { data = await resp.json(); } catch { /* пустой ответ */ }
   if (!resp.ok) {
+    if (resp.status === 401 && !path.startsWith("/api/auth")) {
+      // сессия истекла/отсутствует: показать окно входа
+      state.auth = Object.assign({}, state.auth, { authenticated: false });
+      applyAuthState();
+      openLogin("Сессия истекла — войдите снова");
+    }
     const detail = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
     throw new Error(detail);
   }
@@ -76,10 +83,133 @@ function post(path, body) {
   });
 }
 
+/* ------------------------------------------------------------- auth */
+/* Панель «Обзор» открыта всем; остальные панели и управляющие API —
+   после входа. Вход: через MySQL (см. auth_service.py) либо, если БД
+   недоступна, по общему паролю WEB_UI_PASSWORD из .env. */
+const PROTECTED_TABS = ["logs", "metrics", "errors", "settings"];
+
+function isAuthed() {
+  return Boolean(state.auth && state.auth.authenticated);
+}
+
+function applyAuthState() {
+  const authed = isAuthed();
+  $("#btn-login-open").hidden = authed;
+  $("#btn-logout").hidden = !authed;
+  $("#auth-user").hidden = !authed;
+  if (authed) {
+    const who = state.auth.username || "";
+    const role = state.auth.role ? " · " + state.auth.role : "";
+    $("#auth-user").textContent = who + role;
+    $("#auth-user").title =
+      "Режим авторизации: " + (state.auth.mode === "env"
+        ? "пароль из .env (БД недоступна)" : "MySQL");
+  }
+  $$(".panel-lock").forEach((el) => { el.hidden = authed; });
+  if (!authed && state.ws) {
+    try { state.ws.close(); } catch { /* ignore */ }
+    state.ws = null;
+  }
+}
+
+async function refreshAuth() {
+  try { state.auth = await api("/api/auth/me"); }
+  catch { state.auth = { authenticated: false, mode: null }; }
+  applyAuthState();
+  return state.auth;
+}
+
+function requireAuth(hint) {
+  if (isAuthed()) return true;
+  openLogin(hint || "Для этого действия требуется вход");
+  return false;
+}
+
+function openLogin(hint) {
+  const mode = state.auth && state.auth.mode;
+  $("#login-error").hidden = true;
+  $("#login-hint").textContent = hint || (mode === "env"
+    ? "БД недоступна — вход по общему паролю WEB_UI_PASSWORD из .env"
+    : "Вход по учётным данным из БД: доступ у роли «Администратор» " +
+      "и у ролей с правом Rocket_Chat_Bot (Status=1)");
+  $("#login-hint").hidden = false;
+  // в режиме без БД логин не запрашивается — только пароль из .env
+  $("#login-user-row").hidden = mode === "env";
+  $("#login-modal").hidden = false;
+  setTimeout(() => {
+    (mode === "env" ? $("#login-pass") : $("#login-user")).focus();
+  }, 0);
+}
+
+function closeLogin() {
+  $("#login-modal").hidden = true;
+  $("#login-pass").value = "";
+}
+
+$("#btn-login-open").onclick = () => openLogin();
+$("#btn-login-cancel").onclick = closeLogin;
+$("#login-modal").addEventListener("click", (e) => {
+  if (e.target === $("#login-modal")) closeLogin();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("#login-modal").hidden) closeLogin();
+});
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-requires-login]")) openLogin();
+});
+
+$("#login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = $("#btn-login-submit");
+  btn.disabled = true;
+  $("#login-error").hidden = true;
+  try {
+    await post("/api/auth/login", {
+      username: $("#login-user").value.trim(),
+      password: $("#login-pass").value,
+    });
+    closeLogin();
+    await refreshAuth();
+    if (isAuthed()) {
+      wsConnect();
+      try {
+        const logs = await api("/api/logs?limit=300");
+        state.logs = logs.items;
+        renderLogs();
+      } catch { /* ignore */ }
+      if ($("#panel-metrics").classList.contains("active")) loadMetrics();
+      if ($("#panel-errors").classList.contains("active")) loadErrors(true);
+      if ($("#panel-settings").classList.contains("active")) loadSettings();
+      toast("Вход выполнен: " + (state.auth.username || ""));
+    }
+  } catch (err) {
+    $("#login-error").textContent = err.message;
+    $("#login-error").hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("#btn-logout").onclick = async () => {
+  try { await post("/api/auth/logout"); } catch { /* ignore */ }
+  state.logs = [];
+  state.settings = null;
+  renderLogs();
+  await refreshAuth();
+  startPolling(); // обзор продолжает обновляться по публичным API
+  toast("Вы вышли из системы");
+};
+
 /* ------------------------------------------------------------- tabs */
 $("#tabs").addEventListener("click", (e) => {
   const btn = e.target.closest(".tab");
   if (!btn) return;
+  if (PROTECTED_TABS.includes(btn.dataset.tab) && !isAuthed()) {
+    openLogin("Для доступа к панели «" + btn.textContent.trim() +
+      "» войдите в систему");
+    return;
+  }
   $$(".tab").forEach((t) => t.classList.toggle("active", t === btn));
   $$(".panel").forEach((p) =>
     p.classList.toggle("active", p.id === "panel-" + btn.dataset.tab));
@@ -111,7 +241,8 @@ function wsConnect() {
     $("#log-ws-state").textContent = "WS: отключено";
     $("#log-ws-state").style.color = "var(--muted)";
     startPolling();
-    if (state.wsRetries < 15) {
+    // переподключаемся только при активной сессии (иначе сервер отклонит)
+    if (isAuthed() && state.wsRetries < 15) {
       state.wsRetries += 1;
       setTimeout(wsConnect, Math.min(10000, 1000 * state.wsRetries));
     }
@@ -120,17 +251,25 @@ function wsConnect() {
 }
 
 function startPolling() {
-  // резервный канал обновлений, если WebSocket недоступен
+  // резервный канал обновлений; для неавторизованных — основной способ
+  // обновления «Обзора» (публичные API: status/health/metrics)
   if (state.liveTimer) return;
   state.liveTimer = setInterval(async () => {
     try {
-      const logs = await api("/api/logs?limit=100");
-      state.logs = logs.items;
-      renderLogs();
+      if (isAuthed()) {
+        const logs = await api("/api/logs?limit=100");
+        state.logs = logs.items;
+        renderLogs();
+      }
       const st = await api("/api/bot/status");
       setBotStatus(st);
       const h = await api("/api/health");
       state.db = h.db; renderDb(); renderStatusbar(h);
+      try {
+        const m = await api("/api/metrics");
+        state.system = m.system;
+        renderSystem();
+      } catch { /* ignore */ }
     } catch { /* сервер недоступен */ }
   }, 5000);
 }
@@ -266,18 +405,22 @@ function drawSpark() {
 
 /* ------------------------------------------------------------- actions */
 $("#btn-bot-start").onclick = async () => {
+  if (!requireAuth()) return;
   try { setBotStatus(await post("/api/bot/start")); toast("Бот запускается…"); }
   catch (e) { toast("Не удалось запустить: " + e.message, true); }
 };
 $("#btn-bot-stop").onclick = async () => {
+  if (!requireAuth()) return;
   try { setBotStatus(await post("/api/bot/stop")); toast("Бот остановлен"); }
   catch (e) { toast("Не удалось остановить: " + e.message, true); }
 };
 $("#btn-bot-restart").onclick = async () => {
+  if (!requireAuth()) return;
   try { setBotStatus(await post("/api/bot/restart")); toast("Перезапуск…"); }
   catch (e) { toast("Ошибка перезапуска: " + e.message, true); }
 };
 $("#btn-bot-check").onclick = async () => {
+  if (!requireAuth()) return;
   const btn = $("#btn-bot-check");
   btn.disabled = true;
   try {
@@ -288,6 +431,7 @@ $("#btn-bot-check").onclick = async () => {
   finally { btn.disabled = false; }
 };
 $("#btn-alert-toggle").onclick = async () => {
+  if (!requireAuth()) return;
   try {
     const st = state.botStatus || {};
     const running = st.alertServer && st.alertServer.state === "running";
@@ -296,6 +440,7 @@ $("#btn-alert-toggle").onclick = async () => {
   } catch (e) { toast("Ошибка: " + e.message, true); }
 };
 $("#btn-parse-test").onclick = async () => {
+  if (!requireAuth()) return;
   const text = $("#parse-input").value.trim();
   if (!text) { toast("Введите текст команды", true); return; }
   $("#parse-result").hidden = false;
@@ -510,6 +655,15 @@ const SETTINGS_SCHEMA = [
     ["ALERT_HTTP_PORT", "Alert: порт (ALERT_HTTP_PORT)"],
     ["ALERT_HTTP_TOKEN", "Alert: токен (ALERT_HTTP_TOKEN)", "secret"],
   ]},
+  { legend: "Авторизация веб-консоли", fields: [
+    ["WEB_UI_PASSWORD", "Пароль без БД (WEB_UI_PASSWORD)", "secret"],
+    ["WEB_UI_SESSION_HOURS", "Жизнь сессии, ч (WEB_UI_SESSION_HOURS)"],
+    ["DB_AUTH_USERS_TABLE", "Таблица пользователей (DB_AUTH_USERS_TABLE)"],
+    ["DB_AUTH_ROLES_TABLE", "Таблица ролей (DB_AUTH_ROLES_TABLE)"],
+    ["DB_AUTH_ROLES_DATA_TABLE", "Таблица прав ролей (DB_AUTH_ROLES_DATA_TABLE)"],
+    ["DB_AUTH_ADMIN_ROLE", "Роль с доступом (DB_AUTH_ADMIN_ROLE)"],
+    ["DB_AUTH_BOT_FEATURE", "Право в users_roles_data (DB_AUTH_BOT_FEATURE)"],
+  ]},
 ];
 
 async function loadSettings() {
@@ -597,6 +751,7 @@ function renderStatusbar(h) {
 
 /* ------------------------------------------------------------- boot */
 window.addEventListener("DOMContentLoaded", async () => {
+  await refreshAuth(); // состояние сессии определяет, какие панели открыты
   try {
     const h = await api("/api/health");
     state.health = h;
@@ -606,16 +761,21 @@ window.addEventListener("DOMContentLoaded", async () => {
   } catch (e) {
     $("#sb-health").textContent = "API недоступен: " + e.message;
   }
-  try {
-    const logs = await api("/api/logs?limit=300");
-    state.logs = logs.items;
-    renderLogs();
-  } catch { /* ignore */ }
-  try {
-    const m = await api("/api/metrics");
-    state.system = m.system;
-    renderSystem();
-  } catch { /* ignore */ }
-  wsConnect();
+  if (isAuthed()) {
+    try {
+      const logs = await api("/api/logs?limit=300");
+      state.logs = logs.items;
+      renderLogs();
+    } catch { /* ignore */ }
+    wsConnect();
+  } else {
+    // обзор без входа: живое обновление по публичным API
+    startPolling();
+    try {
+      const m = await api("/api/metrics");
+      state.system = m.system;
+      renderSystem();
+    } catch { /* ignore */ }
+  }
   setInterval(refreshHealth, 15000);
 });
