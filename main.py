@@ -7,18 +7,30 @@
     (по МСК и/или номерам резонаторов, по ID сохранённого протокола).
 
 Работает автономно: опрашивает REST API Rocket.Chat (polling) и читает
-производственную MySQL-БД. Запуск: python main.py [--check]
+производственную MySQL-БД.
+
+Веб-консоль: при запуске main.py (или собранного через PyInstaller .exe)
+автоматически стартует веб-интерфейс на собственном HTTP-сервере
+(FastAPI + uvicorn, порт WEB_UI_PORT, по умолчанию 3000), а цикл бота
+работает в фоновом потоке того же процесса — консоль может запускать/
+останавливать/перезапускать бота, смотреть живые логи, метрики,
+журнал ошибок и править .env.
+
+Запуск:
+    python main.py                 # бот + веб-консоль (по умолчанию)
+    python main.py --no-web-ui     # только бот (консоль не запускается)
+    python main.py --check         # проверка окружения и выход
 """
 from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
-import time
+import threading
 
+import bot_manager
 from config import SETTINGS
-from handlers import CommandHandler
-from rc_client import RocketChatClient, RocketChatError
 
 log = logging.getLogger("rocketbot")
 
@@ -33,108 +45,77 @@ def _setup_logging() -> None:
 
 def _check() -> int:
     """Проверка окружения: Rocket.Chat + БД. Код 0 — всё в порядке."""
-    ok = True
-    print(f"Rocket.Chat: {SETTINGS.rc_url}")
-    try:
-        client = RocketChatClient(
-            SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
-        print(f"  OK: вошли как {client.bot_username}")
-    except RocketChatError as e:
-        ok = False
-        print(f"  FAIL: {e}")
-
-    print(f"БД: {SETTINGS.db_url.split('@')[-1]}")
-    import db
-    if db.db_available():
-        try:
-            specs = __import__("spec_service").load_spec_names()
-            print(f"  OK: спецификаций в справочнике: {len(specs)}")
-        except Exception as e:
-            ok = False
-            print(f"  FAIL: {e}")
-    else:
-        ok = False
-        print("  FAIL: БД недоступна (проверьте DB_URL / DB_HOST, DB_USER, ...)")
-
-    print(f"Папка отчётов PDF: {SETTINGS.reports_dir}")
-    print("Шрифты:", "ок" if __import__("pdf_render")._register_fonts()[0]
-          not in (None, "Helvetica") else "не найден шрифт с кириллицей (см. README)")
-
-    if SETTINGS.llm_enabled:
-        import llm_client
-        print(f"LLM (AI-разбор команд): {SETTINGS.llm_base_url} "
-              f"({SETTINGS.llm_model})")
-        ok_llm, info = llm_client.check_available()
-        # без LLM бот продолжает работать на детерминированном парсере
-        print(f"  {'OK' if ok_llm else 'WARN'}: {info}")
-    else:
-        print("LLM (AI-разбор команд): отключён (LLM_ENABLED=false) — "
-              "только детерминированный парсер")
-    return 0 if ok else 1
+    return bot_manager.MANAGER.run_diagnostics_check()["exitCode"]
 
 
 def run() -> None:
-    client = RocketChatClient(
-        SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
-    handler = CommandHandler(client)
-    log.info("Бот запущен: %s (пользователь %s, polling каждые %s c, "
-             "канал %s)", SETTINGS.rc_url, SETTINGS.rc_bot_user,
-             SETTINGS.poll_interval, SETTINGS.startup_channel or "—")
-
-    # сообщение о готовности в подключённый канал
-    if SETTINGS.startup_channel:
-        try:
-            client.send_to_channel(SETTINGS.startup_channel,
-                                   "✅ RocketBot запущен и готов к работе.\n"
-                                   "Команды принимаю только в личных сообщениях: "
-                                   "пишите мне в ЛС (help — справка). "
-                                   "В этот канал пишу только статусы и оповещения.")
-            log.info("Сообщение о готовности отправлено в #%s",
-                     SETTINGS.startup_channel)
-        except RocketChatError as e:
-            log.error("Не удалось отправить сообщение о готовности в #%s: %s",
-                      SETTINGS.startup_channel, e)
-
-    backoff = SETTINGS.poll_interval
-    try:
-        while True:
-            try:
-                updates = client.poll()
-                # изоляция сбоев: ошибка одного сообщения не должна ронять
-                # всю пачку и останавливать бота до перезапуска
-                for inc in updates:
-                    try:
-                        handler.handle(inc)
-                    except Exception:                    # noqa: BLE001
-                        log.exception("Не удалось обработать сообщение id=%s "
-                                      "от @%s", inc.msg_id, inc.username)
-                backoff = SETTINGS.poll_interval
-            except RocketChatError as e:
-                log.error("Rocket.Chat: %s — повторный вход через %s c",
-                          e, backoff)
-                time.sleep(backoff)
-                backoff = min(backoff * 2, 120)
-                try:
-                    client.relogin()
-                except RocketChatError as e2:
-                    log.error("Повторный вход не удался: %s", e2)
-            except Exception:                            # noqa: BLE001
-                log.exception("Необработанная ошибка цикла")
-                time.sleep(backoff)
-            time.sleep(SETTINGS.poll_interval)
-    except KeyboardInterrupt:
-        log.info("Остановлено пользователем")
+    """Запуск бота без веб-консоли (режим совместимости)."""
+    manager = bot_manager.MANAGER
+    manager.start_bot()
+    manager.wait()
 
 
 def main() -> None:
     _setup_logging()
-    ap = argparse.ArgumentParser(description="RocketBot — бот ассистента для Rocket.Chat")
+    ap = argparse.ArgumentParser(
+        description="RocketBot — бот ассистента для Rocket.Chat")
     ap.add_argument("--check", action="store_true",
                     help="проверить подключение к Rocket.Chat и БД и выйти")
+    ap.add_argument("--no-web-ui", action="store_true",
+                    help="запуск без веб-консоли (только бот, как раньше)")
+    ap.add_argument("--web-host", default=None,
+                    help="адрес веб-консоли (переопределяет WEB_UI_HOST)")
+    ap.add_argument("--web-port", type=int, default=None,
+                    help="порт веб-консоли (переопределяет WEB_UI_PORT)")
     args = ap.parse_args()
+
+    manager = bot_manager.MANAGER
+
     if args.check:
         sys.exit(_check())
-    run()
+
+    web_enabled = SETTINGS.web_ui_enabled and not args.no_web_ui
+    if not web_enabled:
+        log.info("Веб-консоль отключена (WEB_UI_ENABLED=false или --no-web-ui)")
+        run()
+        return
+
+    # --- веб-консоль: uvicorn в главном потоке, бот в фоновом --------------
+    import uvicorn
+    import webapp
+
+    host = (args.web_host or SETTINGS.web_ui_host or "0.0.0.0").strip()
+    port = int(args.web_port or SETTINGS.web_ui_port or 3000)
+    app = webapp.create_app(manager)
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level="warning"))
+
+    def _on_stop_signal(sig, frame):
+        log.info("Сигнал остановки: завершаем работу...")
+        server.handle_exit(sig, frame)
+
+    # Обработчики сигналов ставятся ДО старта серверов, чтобы ранний
+    # SIGINT/SIGTERM не убил процесс между «порты открыты» и «обработчики
+    # установлены» (uvicorn переустановит их внутри run()). Паттерн взят из
+    # P_Mail_Server_console/web_Ui_fix (mail_server/main.py).
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _on_stop_signal)
+        except ValueError:  # не в главном потоке — поведение по умолчанию
+            pass
+
+    manager.start_bot()
+    log.info("Веб-консоль RocketBot: http://%s:%s (статика: static/, "
+             "API: /api/*, WebSocket: /ws)", host, port)
+    print(f"✅ RocketBot Console: http://localhost:{port}")
+
+    try:
+        # uvicorn сам обработает сигналы (handle_exit) и корректно завершится
+        server.run()
+    finally:
+        manager.shutdown()
+        log.info("RocketBot остановлен")
 
 
 if __name__ == "__main__":

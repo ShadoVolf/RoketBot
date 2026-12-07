@@ -23,6 +23,8 @@ def _get_base_dir() -> Path:
 
 
 _BASE_DIR = _get_base_dir()
+# Публичный алиас: используется сервисами (error_log_service, webapp и др.)
+BASE_DIR = _BASE_DIR
 
 
 def _load_dotenv(path: Path) -> None:
@@ -100,6 +102,17 @@ class Settings:
     spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
     psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
     protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
+
+    # --- Веб-консоль (Web UI) ------------------------------------------------
+    # Собственный HTTP-сервер консоли запускается автоматически вместе с ботом
+    # (main.py / rocketbot.exe). Выключить: WEB_UI_ENABLED=false
+    web_ui_enabled: bool = _get("WEB_UI_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    web_ui_host: str = _get("WEB_UI_HOST", "0.0.0.0")
+    web_ui_port: int = _get_int("WEB_UI_PORT", 3000)
+    # Локальная SQLite-БД телеметрии (фолбэк, когда MySQL недоступен)
+    telemetry_db_path: str = _get(
+        "TELEMETRY_DB_PATH", str(_BASE_DIR / "data" / "rocketbot_telemetry.db"))
 
     # --- LLM: AI-разбор команд (как модуль Assistant в DashBoard_New) ---------
     # OpenAI-совместимый API (LM Studio). false = только детерминированный парсер.

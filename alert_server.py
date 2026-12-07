@@ -21,7 +21,10 @@
 
 GET /health -> {"ok": true} (проверка живости, без отправки в чат).
 
-Запуск: python alert_server.py
+Запуск:
+  python alert_server.py                     # отдельный сервис
+  либо из веб-консоли (кнопка «Alert-сервер»): create_server() в потоке.
+
 Переменные окружения (.env): RC_URL, RC_BOT_USER, RC_BOT_PASSWORD,
   ALERT_CHANNEL=alerts            # канал трансляции
   ALERT_HTTP_HOST=0.0.0.0
@@ -37,6 +40,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 
+import error_log_service
 from config import SETTINGS            # подхватывает .env
 from rc_client import RocketChatClient, RocketChatError
 
@@ -148,10 +152,19 @@ class AlertHandler(BaseHTTPRequestHandler):
             send_to_channel(_alert_channel, message)
         except RocketChatError as e:
             log.error("Отправка не удалась: %s", e)
+            error_log_service.log_error(
+                f"Alert delivery failed: {e}",
+                level="error", source="rocketbot.alert_server", exc=e,
+                command=str(data.get("source") or ""),
+            )
             self._reply(502, {"ok": False, "error": str(e)})
             return
         except Exception as e:                           # noqa: BLE001
             log.exception("Ошибка обработки запроса")
+            error_log_service.log_error(
+                f"Alert server unhandled error: {e}",
+                level="critical", source="rocketbot.alert_server", exc=e,
+            )
             self._reply(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
             return
         log.info("Отправлено в #%s: %s", _alert_channel, message.splitlines()[0])
@@ -161,25 +174,37 @@ class AlertHandler(BaseHTTPRequestHandler):
         log.debug("%s - %s", self.address_string(), fmt % args)
 
 
+def create_server(host: Optional[str] = None,
+                  port: Optional[int] = None) -> ThreadingHTTPServer:
+    """Создать HTTP-сервер оповещений.
+
+    Может вызываться из веб-консоли (bot_manager запускает его в потоке) —
+    в этом случае клиент Rocket.Chat создаётся лениво при первом вызове.
+    """
+    global _client
+    if _client is None:
+        _client = RocketChatClient(
+            SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
+    resolved_host = (host or os.environ.get("ALERT_HTTP_HOST", "0.0.0.0")
+                     or "0.0.0.0").strip()
+    try:
+        resolved_port = int(port or os.environ.get("ALERT_HTTP_PORT", "8085"))
+    except ValueError:
+        resolved_port = 8085
+    if not _alert_channel:
+        log.warning("ALERT_CHANNEL не задан — сообщения будут отклоняться")
+    log.info("HTTP-сервер оповещений: http://%s:%s -> канал #%s",
+             resolved_host, resolved_port, _alert_channel or "?")
+    return ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+
+
 def main() -> None:
     logging.basicConfig(
         level=getattr(logging, SETTINGS.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    global _client
-    _client = RocketChatClient(
-        SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
-    host = os.environ.get("ALERT_HTTP_HOST", "0.0.0.0").strip() or "0.0.0.0"
-    try:
-        port = int(os.environ.get("ALERT_HTTP_PORT", "8085"))
-    except ValueError:
-        port = 8085
-    if not _alert_channel:
-        log.warning("ALERT_CHANNEL не задан — сообщения будут отклоняться")
-    server = ThreadingHTTPServer((host, port), AlertHandler)
-    log.info("HTTP-сервер оповещений: http://%s:%s -> канал #%s",
-             host, port, _alert_channel or "?")
+    server = create_server()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
