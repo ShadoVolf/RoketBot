@@ -23,6 +23,8 @@ def _get_base_dir() -> Path:
 
 
 _BASE_DIR = _get_base_dir()
+# Публичный алиас: используется сервисами (error_log_service, webapp и др.)
+BASE_DIR = _BASE_DIR
 
 
 def _load_dotenv(path: Path) -> None:
@@ -77,18 +79,17 @@ class Settings:
     startup_channel: str = _get("RC_STARTUP_CHANNEL", "PKRF_Data")
 
     # --- БД (MySQL, как в DashBoard_New) ------------------------------------
-    db_url: str = _get(
-        "DB_URL",
-        # по умолчанию собираем из отдельных переменных
-        (
-            "mysql+pymysql://{user}:{password}@{host}:{port}/{db}?charset=utf8mb4"
-        ).format(
-            user=_get("DB_USER", "root"),
-            password=_get("DB_PASSWORD", ""),
-            host=_get("DB_HOST", "127.0.0.1"),
-            port=_get("DB_PORT", "3306"),
-            db=_get("DB_NAME", "resonator"),
-        ),
+    # Пустой DB_URL (после сохранения настроек через веб-консоль в .env
+    # попадает строка "DB_URL=") не должен перекрывать сборку строки
+    # подключения из отдельных переменных DB_HOST/DB_USER/...
+    db_url: str = _get("DB_URL") or (
+        "mysql+pymysql://{user}:{password}@{host}:{port}/{db}?charset=utf8mb4"
+    ).format(
+        user=_get("DB_USER", "root"),
+        password=_get("DB_PASSWORD", ""),
+        host=_get("DB_HOST", "127.0.0.1"),
+        port=_get("DB_PORT", "3306"),
+        db=_get("DB_NAME", "resonator"),
     )
 
     # --- Схема данных (при несовпадении имён таблиц правится здесь/в .env) --
@@ -100,6 +101,17 @@ class Settings:
     spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
     psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
     protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
+
+    # --- Веб-консоль (Web UI) ------------------------------------------------
+    # Собственный HTTP-сервер консоли запускается автоматически вместе с ботом
+    # (main.py / rocketbot.exe). Выключить: WEB_UI_ENABLED=false
+    web_ui_enabled: bool = _get("WEB_UI_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    web_ui_host: str = _get("WEB_UI_HOST", "0.0.0.0")
+    web_ui_port: int = _get_int("WEB_UI_PORT", 3000)
+    # Локальная SQLite-БД телеметрии (фолбэк, когда MySQL недоступен)
+    telemetry_db_path: str = _get(
+        "TELEMETRY_DB_PATH", str(_BASE_DIR / "data" / "rocketbot_telemetry.db"))
 
     # --- LLM: AI-разбор команд (как модуль Assistant в DashBoard_New) ---------
     # OpenAI-совместимый API (LM Studio). false = только детерминированный парсер.
@@ -113,14 +125,18 @@ class Settings:
     llm_max_tokens: int = _get_int("LLM_MAX_TOKENS", 512)
 
     # --- Прочее -------------------------------------------------------------
-    reports_dir: Path = Path(_get("BOT_REPORTS_DIR", str(_BASE_DIR / "reports")))
+    # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат
+    # к папке reports рядом с main.py / .exe, а не к cwd процесса.
+    reports_dir: Path = Path(
+        _get("BOT_REPORTS_DIR") or str(_BASE_DIR / "reports"))
     log_level: str = _get("BOT_LOG_LEVEL", "INFO")
     max_rows_in_chat: int = _get_int("BOT_MAX_ROWS_IN_CHAT", 60)
     pdf_font_dirs: tuple = field(
         default_factory=lambda: tuple(
             p
             for p in (
-                _get("BOT_FONTS_DIR", str(_BASE_DIR / "fonts")),
+                # пустое значение — откат к fonts/ рядом с main.py / .exe
+                _get("BOT_FONTS_DIR") or str(_BASE_DIR / "fonts"),
                 "/usr/share/fonts/truetype/dejavu",
                 "/usr/share/fonts/dejavu",
                 "/Library/Fonts",

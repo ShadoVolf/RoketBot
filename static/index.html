@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RocketBot Console</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">RB</span>
+      <span class="brand-title">RocketBot Console</span>
+      <span class="brand-version" id="app-version"></span>
+    </div>
+    <div class="topbar-status">
+      <span class="pill" id="bot-state-pill"><span class="dot"></span><span id="bot-state-text">—</span></span>
+      <span class="uptime" id="bot-uptime" title="Время работы бота">—</span>
+      <span class="auth-area">
+        <span class="auth-user" id="auth-user" hidden></span>
+        <button class="btn" id="btn-login-open">Войти</button>
+        <button class="btn" id="btn-logout" hidden>Выйти</button>
+      </span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="overview">Обзор</button>
+    <button class="tab" data-tab="logs">Логи</button>
+    <button class="tab" data-tab="metrics">Метрики</button>
+    <button class="tab" data-tab="errors">Ошибки</button>
+    <button class="tab" data-tab="settings">Настройки</button>
+  </nav>
+
+  <main class="content">
+
+    <!-- ================================================= ОБЗОР -->
+    <section class="panel active" id="panel-overview">
+      <div class="cards">
+        <div class="card">
+          <div class="card-title">Бот</div>
+          <div class="kv"><span>Состояние</span><b id="ov-bot-state">—</b></div>
+          <div class="kv"><span>Аптайм</span><b id="ov-bot-uptime">—</b></div>
+          <div class="kv"><span>Перезапусков</span><b id="ov-bot-restarts">0</b></div>
+          <div class="kv wide"><span>Последняя ошибка</span><b id="ov-bot-error">—</b></div>
+        </div>
+        <div class="card">
+          <div class="card-title">Rocket.Chat</div>
+          <div class="kv wide"><span>Сервер</span><b id="ov-rc-url">—</b></div>
+          <div class="kv"><span>Пользователь</span><b id="ov-rc-user">—</b></div>
+          <div class="kv"><span>Интервал опроса</span><b id="ov-rc-poll">—</b></div>
+          <div class="kv"><span>Alert-сервер</span><b id="ov-alert-state">—</b></div>
+        </div>
+        <div class="card">
+          <div class="card-title">База данных</div>
+          <div class="kv"><span>Драйвер</span><b id="ov-db-driver">—</b></div>
+          <div class="kv wide"><span>Цель</span><b id="ov-db-target">—</b></div>
+          <div class="kv"><span>Задержка</span><b id="ov-db-latency">—</b></div>
+          <div class="kv"><span>Ошибок / событий</span><b id="ov-db-counts">—</b></div>
+        </div>
+        <div class="card">
+          <div class="card-title">Система <span class="muted" id="ov-hostname"></span></div>
+          <div class="kv"><span>CPU</span><b id="ov-sys-cpu">—</b></div>
+          <div class="kv"><span>Память</span><b id="ov-sys-mem">—</b></div>
+          <div class="kv"><span>Процесс бота</span><b id="ov-sys-rss">—</b></div>
+          <div class="kv"><span>Аптайм сервера</span><b id="ov-sys-uptime">—</b></div>
+          <canvas id="spark" class="spark" width="280" height="56"></canvas>
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button class="btn primary" id="btn-bot-start">Запустить бота</button>
+        <button class="btn" id="btn-bot-stop">Остановить</button>
+        <button class="btn" id="btn-bot-restart">Перезапустить</button>
+        <button class="btn" id="btn-bot-check">Диагностика (--check)</button>
+        <button class="btn" id="btn-alert-toggle">Alert-сервер</button>
+      </div>
+
+      <div class="card" id="check-result" hidden>
+        <div class="card-title">Результат проверки окружения</div>
+        <pre class="log-view" id="check-output"></pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Тест парсера команд (chat_parser)</div>
+        <div class="parse-row">
+          <input type="text" id="parse-input" maxlength="500"
+                 placeholder="например: спецификация РК507-98.415М-220">
+          <button class="btn primary" id="btn-parse-test">Проверить</button>
+        </div>
+        <pre class="log-view" id="parse-result" hidden></pre>
+      </div>
+    </section>
+
+    <!-- ================================================= ЛОГИ -->
+    <section class="panel" id="panel-logs">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
+      <div class="toolbar">
+        <select id="log-level">
+          <option value="">Все уровни</option>
+          <option>DEBUG</option>
+          <option>INFO</option>
+          <option>WARNING</option>
+          <option>ERROR</option>
+          <option>CRITICAL</option>
+          <option>SYSTEM</option>
+        </select>
+        <input type="search" id="log-search" placeholder="Поиск по логам...">
+        <label class="chk"><input type="checkbox" id="log-live" checked> Живой поток</label>
+        <span class="muted" id="log-ws-state"></span>
+        <button class="btn danger" id="btn-logs-clear">Очистить</button>
+      </div>
+      <div class="log-list" id="log-list"></div>
+    </section>
+
+    <!-- ================================================= МЕТРИКИ -->
+    <section class="panel" id="panel-metrics">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
+      <div class="cards">
+        <div class="card"><div class="card-title">Запросов всего</div><div class="big" id="mt-total">—</div></div>
+        <div class="card"><div class="card-title">Пользователей</div><div class="big" id="mt-users">—</div></div>
+        <div class="card"><div class="card-title">Успешных, %</div><div class="big" id="mt-success">—</div></div>
+        <div class="card"><div class="card-title">Средний отклик</div><div class="big" id="mt-avg">—</div></div>
+        <div class="card"><div class="card-title">Через LLM, %</div><div class="big" id="mt-llm">—</div></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-title">Команды (intent)</div>
+          <table class="tbl" id="tbl-intents">
+            <thead><tr><th>Intent</th><th>Кол-во</th><th>Средний отклик</th><th>Сбои</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <div class="card-title">Активные пользователи</div>
+          <table class="tbl" id="tbl-users">
+            <thead><tr><th>Пользователь</th><th>Запросов</th><th>Средний отклик</th><th>Успех, %</th><th>Был</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Запросы за 24 часа</div>
+        <div class="timeline" id="mt-timeline"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Последние события</div>
+        <table class="tbl" id="tbl-recent">
+          <thead><tr><th>Время</th><th>Пользователь</th><th>Intent</th><th>Команда</th><th>мс</th><th>OK</th><th>LLM</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ================================================= ОШИБКИ -->
+    <section class="panel" id="panel-errors">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
+      <div class="badges" id="err-badges">
+        <span class="badge" id="badge-unresolved">нерешённых: —</span>
+        <span class="badge crit" id="badge-critical">critical: —</span>
+        <span class="badge err" id="badge-error">error: —</span>
+        <span class="badge warn" id="badge-warning">warning: —</span>
+      </div>
+      <div class="toolbar">
+        <select id="err-level">
+          <option value="">Все уровни</option>
+          <option value="warning">warning</option>
+          <option value="error">error</option>
+          <option value="critical">critical</option>
+        </select>
+        <select id="err-resolved">
+          <option value="">Все записи</option>
+          <option value="false">Нерешённые</option>
+          <option value="true">Решённые</option>
+        </select>
+        <input type="search" id="err-search" placeholder="Поиск: сообщение, тип, источник, пользователь...">
+        <button class="btn" id="btn-err-refresh">Обновить</button>
+        <button class="btn danger" id="btn-err-clear">Очистить решённые</button>
+        <button class="btn" id="btn-err-add">+ Запись</button>
+      </div>
+      <table class="tbl errors" id="tbl-errors">
+        <thead>
+          <tr><th>ID</th><th>Время</th><th>Уровень</th><th>Источник</th><th>Тип</th><th>Сообщение</th><th>Пользователь</th><th>Статус</th><th></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <div class="muted" id="err-more"></div>
+    </section>
+
+    <!-- ================================================= НАСТРОЙКИ -->
+    <section class="panel" id="panel-settings">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
+      <div class="notice">Изменения сохраняются в <b id="set-env-path">.env</b> и применяются после перезапуска приложения.</div>
+      <div class="settings-grid" id="settings-form"></div>
+      <div class="actions-row">
+        <button class="btn primary" id="btn-settings-save">Сохранить .env</button>
+        <button class="btn" id="btn-test-db">Проверить БД</button>
+        <button class="btn" id="btn-test-rc">Проверить Rocket.Chat</button>
+        <button class="btn" id="btn-test-llm">Проверить LLM</button>
+      </div>
+      <pre class="log-view" id="settings-result" hidden></pre>
+    </section>
+
+  </main>
+
+  <footer class="statusbar">
+    <span id="sb-health">—</span>
+    <span id="sb-conn">—</span>
+  </footer>
+
+  <div class="modal-backdrop" id="login-modal" hidden>
+    <form class="modal" id="login-form" autocomplete="off">
+      <div class="modal-title">Вход в RocketBot Console</div>
+      <div class="modal-hint" id="login-hint"></div>
+      <div class="field" id="login-user-row">
+        <label for="login-user">Логин</label>
+        <input id="login-user" type="text" autocomplete="username">
+      </div>
+      <div class="field">
+        <label for="login-pass">Пароль</label>
+        <input id="login-pass" type="password" autocomplete="current-password">
+      </div>
+      <div class="login-error" id="login-error" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="btn-login-cancel">Отмена</button>
+        <button type="submit" class="btn primary" id="btn-login-submit">Войти</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
