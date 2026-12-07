@@ -60,8 +60,11 @@ class RingBufferHandler(logging.Handler):
                 trace = self.format(record)
                 if trace and message in trace:
                     message = trace
+            # _silent=False: записи стандартного logging (rc_client, handlers,
+            # ...) тоже уходят в WebSocket-событие log:entry — «живые логи»
+            # консоли показывают весь журнал, а не только явные append_log.
             self._manager.append_log(
-                record.levelname, record.name, message, _silent=True)
+                record.levelname, record.name, message, _silent=False)
         except Exception:                                # noqa: BLE001
             self.handleError(record)
 

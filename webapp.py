@@ -212,7 +212,9 @@ def save_settings(updates: dict[str, str],
     lines.append("")
 
     path = _env_file_path()
-    tmp = path.with_suffix(".env.tmp")
+    # with_name, а не with_suffix: для имени ".env" (скрытый файл без суффикса)
+    # with_suffix(".env.tmp") дал бы ".env.env.tmp"
+    tmp = path.with_name(".env.tmp")
     tmp.write_text("\n".join(lines), encoding="utf-8")
     os.replace(tmp, path)
     return {"ok": True}
@@ -255,6 +257,14 @@ def create_app(manager: BotManager) -> FastAPI:
 
     _ws_clients: set[WebSocket] = set()
     loop: Optional[asyncio.AbstractEventLoop] = None
+    # Строгие ссылки на фоновые задачи: asyncio хранит задачи только слабо,
+    # без ссылки их может собрать GC (телеметрия/рассылка «замолчат»).
+    _bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn(coro) -> None:
+        task = asyncio.create_task(coro)
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
 
     def _on_manager_event(event_type: str, payload: Any) -> None:
         """Мост из потоков бота в event loop (логи, статусы)."""
@@ -262,7 +272,7 @@ def create_app(manager: BotManager) -> FastAPI:
             return
         try:
             loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(_broadcast(event_type, payload)))
+                lambda: _spawn(_broadcast(event_type, payload)))
         except RuntimeError:                             # loop ещё не готов
             pass
 
@@ -288,7 +298,7 @@ def create_app(manager: BotManager) -> FastAPI:
                     "status": manager.status(),
                 })
 
-        asyncio.create_task(_telemetry_loop())
+        _spawn(_telemetry_loop())
         manager.append_log("SYSTEM", "web.server",
                            f"{APP_TITLE} готова (версия {APP_VERSION})")
 
@@ -312,35 +322,39 @@ def create_app(manager: BotManager) -> FastAPI:
         }
 
     # -------------------------------------------------------- bot control
+    # stop/restart/check и alert-сервер блокируют (join потока бота, сетевые
+    # проверки с таймаутами до ~15 c) — выполняем в отдельном потоке
+    # (asyncio.to_thread), чтобы не замораживать event loop: иначе на время
+    # операции «виснут» UI и отваливаются WebSocket-клиенты по ping-timeout.
     @app.get("/api/bot/status")
     async def bot_status():
         return manager.status()
 
     @app.post("/api/bot/start")
     async def bot_start():
-        return manager.start_bot()
+        return await asyncio.to_thread(manager.start_bot)
 
     @app.post("/api/bot/stop")
     async def bot_stop():
-        return manager.stop_bot()
+        return await asyncio.to_thread(manager.stop_bot)
 
     @app.post("/api/bot/restart")
     async def bot_restart():
-        return manager.restart_bot()
+        return await asyncio.to_thread(manager.restart_bot)
 
     @app.post("/api/bot/check")
     async def bot_check():
         manager.append_log("SYSTEM", "diagnostics",
                            "Запуск проверки окружения из веб-консоли...")
-        return manager.run_diagnostics_check()
+        return await asyncio.to_thread(manager.run_diagnostics_check)
 
     @app.post("/api/alert-server/start")
     async def alert_start():
-        return manager.start_alert_server()
+        return await asyncio.to_thread(manager.start_alert_server)
 
     @app.post("/api/alert-server/stop")
     async def alert_stop():
-        return manager.stop_alert_server()
+        return await asyncio.to_thread(manager.stop_alert_server)
 
     # ---------------------------------------------------------- parse-test
     @app.post("/api/bot/parse-test")

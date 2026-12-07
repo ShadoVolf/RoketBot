@@ -79,7 +79,12 @@ a = Analysis(
         "uvicorn.lifespan.off",
         "uvicorn.logging",
         "uvicorn.error",
+        # middleware импортируются динамически по строке импорта —
+        # без явного перечисления PyInstaller их не кладёт в сборку
         "uvicorn.middleware",
+        "uvicorn.middleware.proxy_headers",
+        "uvicorn.middleware.asgi2",
+        "uvicorn.middleware.message_logger",
         "websockets",
         "wsproto",
         "h11",

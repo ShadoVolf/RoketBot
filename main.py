@@ -27,7 +27,6 @@ import argparse
 import logging
 import signal
 import sys
-import threading
 
 import bot_manager
 from config import SETTINGS
