@@ -3,7 +3,7 @@
 RocketBot — спецификация PyInstaller.
 
 Сборка:
-    pyinstaller rocketbot.spec
+    pyinstaller RocketBot.spec
 
 Результат:
     dist/rocketbot/           — папка (рекомендуется, см. README)
@@ -13,6 +13,8 @@ RocketBot — спецификация PyInstaller.
     * Файл .env должен лежать рядом с исполняемым файлом (не внутри exe).
     * Папка fonts/ с шрифтами DejaVu копируется автоматически — её можно
       не распространять отдельно, но можно переопределить через BOT_FONTS_DIR.
+    * Папка static/ (файлы веб-консоли) копируется автоматически — без неё
+      веб-интерфейс в сборке откроется без оформления.
     * Папка reports/ создаётся автоматически при первом запуске.
 """
 
@@ -23,7 +25,7 @@ from pathlib import Path
 # Настройки сборки
 # ---------------------------------------------------------------------------
 APP_NAME = "rocketbot"
-ENTRY_SCRIPT = "main.py"          # точка входа основного бота
+ENTRY_SCRIPT = "main.py"          # точка входа: бот + веб-консоль
 # Для сборки alert_server как отдельного exe раскомментируйте:
 # ENTRY_SCRIPT = "alert_server.py"
 
@@ -39,10 +41,56 @@ a = Analysis(
     datas=[
         # Шрифты DejaVu (кириллица для PDF) — копируем в папку fonts рядом с exe
         ("fonts", "fonts"),
+        # Файлы веб-консоли (HTML/CSS/JS) — обязательны для Web UI в сборке
+        ("static", "static"),
         # .env.example — как шаблон для пользователя
         (".env.example", "."),
     ],
     hiddenimports=[
+        # --- Веб-консоль: FastAPI / uvicorn / pydantic --------------------
+        "fastapi",
+        "fastapi.middleware",
+        "fastapi.middleware.cors",
+        "starlette",
+        "starlette.responses",
+        "starlette.staticfiles",
+        "starlette.websockets",
+        "pydantic",
+        "pydantic_core",
+        "uvicorn",
+        "uvicorn.config",
+        "uvicorn.main",
+        "uvicorn.server",
+        "uvicorn.loop",
+        "uvicorn.loops",
+        "uvicorn.loops.auto",
+        "uvicorn.loops.asyncio",
+        "uvicorn.protocols",
+        "uvicorn.protocols.http",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.http.h11_impl",
+        "uvicorn.protocols.http.httptools_impl",
+        "uvicorn.protocols.websockets",
+        "uvicorn.protocols.websockets.auto",
+        "uvicorn.protocols.websockets.websockets_impl",
+        "uvicorn.protocols.websockets.wsproto_impl",
+        "uvicorn.lifespan",
+        "uvicorn.lifespan.on",
+        "uvicorn.lifespan.off",
+        "uvicorn.logging",
+        "uvicorn.error",
+        "uvicorn.middleware",
+        "websockets",
+        "wsproto",
+        "h11",
+        "httptools",
+        "anyio",
+        "anyio._backends",
+        "anyio._backends._asyncio",
+        "sniffio",
+        # системные метрики веб-консоли
+        "psutil",
+        # --- Существующие зависимости бота --------------------------------
         # SQLAlchemy / PyMySQL
         "sqlalchemy",
         "sqlalchemy.dialects.mysql",
@@ -187,20 +235,27 @@ USAGE = """
 После сборки:
 
   Windows:
-    dist\\rocketbot\\rocketbot.exe          — основной бот
+    dist\\rocketbot\\rocketbot.exe          — бот + веб-консоль
     dist\\rocketbot\\.env.example         — переименуйте в .env и заполните
+    dist\\rocketbot\\static\\             — файлы веб-консоли (уже внутри)
     dist\\rocketbot\\fonts\\             — шрифты DejaVu (уже внутри)
     dist\\rocketbot\\reports\\            — создастся автоматически
 
   Linux:
-    dist/rocketbot/rocketbot                — основной бот
+    dist/rocketbot/rocketbot                — бот + веб-консоль
     (аналогично .env.example -> .env)
 
+После запуска веб-консоль доступна на http://localhost:3000
+(порт/адрес настраиваются через WEB_UI_PORT / WEB_UI_HOST в .env).
+
 Для сборки alert_server как отдельного сервиса:
-    1. Скопируйте rocketbot.spec -> alert_server.spec
+    1. Скопируйте RocketBot.spec -> alert_server.spec
     2. Замените ENTRY_SCRIPT на "alert_server.py"
     3. pyinstaller alert_server.spec
 
 Проверка перед запуском:
     rocketbot.exe --check
+
+Запуск без веб-консоли (только бот):
+    rocketbot.exe --no-web-ui
 """
