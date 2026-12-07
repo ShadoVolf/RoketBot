@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: 56caafb096cd786a5755eeb931ba57e1d01bf90f)# RocketBot — ассистент для Rocket.Chat (отдельный сервер)
+# RocketBot — ассистент для Rocket.Chat (отдельный сервер)
 
 Python-бот для [Rocket.Chat](https://rc.morion.com.ru), реализующий часть
 функционала ассистента из проекта
@@ -28,7 +28,16 @@ Python-бот для [Rocket.Chat](https://rc.morion.com.ru), реализующ
 ## Архитектура
 
 ```
-main.py             — точка входа: цикл опроса Rocket.Chat (polling REST API)
+main.py             — точка входа: бот (поток опроса Rocket.Chat) + автоматический
+                      запуск веб-консоли на собственном HTTP-сервере
+webapp.py           — веб-консоль (FastAPI): REST API, WebSocket, статика
+bot_manager.py      — менеджер бота/логов/метрик: цикл бота в фоновом потоке,
+                      кольцевой буфер логов, системные метрики, диагностика
+error_log_service.py — журнал ошибок и метрики активности (bot_error_logs,
+                      bot_engagement_events): MySQL + SQLite-фолбэк
+static/             — файлы веб-консоли (HTML/CSS/JS, без Node-сборки)
+alert_server.py     — HTTP-сервер оповещений от оборудования (отдельный процесс
+                      или поток внутри консоли)
 rc_client.py        — клиент Rocket.Chat REST API: login, история чатов,
                       отправка сообщений, upload файлов (без внешних SDK)
 chat_parser.py      — детерминированный разбор запросов,
@@ -91,8 +100,12 @@ cp .env.example .env    # затем заполните доступы
 
 ```bash
 python main.py --check   # проверка Rocket.Chat + БД + шрифтов
-python main.py           # запуск сервера бота
+python main.py           # бот + веб-консоль (по умолчанию)
 ```
+
+После запуска веб-консоль доступна на **http://localhost:3000**
+(порт/адрес настраиваются через `WEB_UI_PORT` / `WEB_UI_HOST` в `.env`;
+запуск без консоли — `python main.py --no-web-ui`).
 
 systemd (`/etc/systemd/system/rocketbot.service`):
 
@@ -125,7 +138,7 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 * **личный чат с ботом** — отвечаем напрямую на любую команду; только здесь
   бот читает входящие сообщения;
 * **каналы и приватные группы** — бот не опрашивает и на сообщения не
-  реагирует; он только пишет туда сам (статус при старте, оповещения, файлы).
+  реагирует; он только пишет туда сам (статусы при старте, оповещения, файлы).
 
 | Запрос | Результат |
 | --- | --- |
@@ -197,6 +210,37 @@ LLM_MODEL=google/gemma-4-e4b-it
 Бот по-прежнему только читает БД: правки данных и `drop_anomalies` остаются
 в десктопном DashBoard_New.
 
+## Веб-консоль (Web UI)
+
+При запуске `main.py` (или собранного через PyInstaller `rocketbot.exe`)
+автоматически стартует **веб-консоль на собственном HTTP-сервере**
+(FastAPI + uvicorn, порт `WEB_UI_PORT`, по умолчанию **3000**). Бот работает
+в фоновом потоке того же процесса — Node.js для интерфейса не нужен,
+всё есть в requirements.txt и попадает в PyInstaller-сборку
+(см. `RocketBot.spec`: папка `static/` + hiddenimports для uvicorn/fastapi).
+
+Возможности консоли:
+
+* **Обзор** — состояние бота (запуск/остановка/перезапуск/диагностика в один
+  клик), Rocket.Chat, БД, системные метрики (CPU/память, графики),
+  тест парсера команд;
+* **Логи** — живой журнал приложения через WebSocket (с фильтрами и поиском);
+* **Метрики** — активность пользователей: команды (intent), средний отклик,
+  доля LLM, топ пользователей, почасовая динамика за 24 ч;
+* **Ошибки** — журнал ошибок из БД (`bot_error_logs`) с фильтрами,
+  отметкой «решена», удалением, очисткой решённых;
+* **Настройки** — просмотр/редактирование `.env` прямо из браузера
+  (секреты маскируются), проверки подключений: БД / Rocket.Chat / LLM.
+
+Журнал ошибок и метрики пишутся в основную MySQL-БД; если она недоступна —
+в локальную SQLite (`data/rocketbot_telemetry.db`), поэтому консоль работает
+в любых условиях. Отключить консоль: `WEB_UI_ENABLED=false` в `.env` или
+флаг `--no-web-ui`.
+
+API консоли (для интеграций): `GET /api/health`, `GET /api/bot/status`,
+`POST /api/bot/start|stop|restart|check`, `GET /api/logs`, `GET /api/metrics`,
+`GET /api/errors`, `GET/PUT /api/settings`, WebSocket `/ws`.
+
 ## HTTP-сервер оповещений от оборудования (эта ветка)
 
 Ветка `feature/alert-http-server` добавляет отдельный сервис
@@ -209,6 +253,9 @@ LLM_MODEL=google/gemma-4-e4b-it
 ```bash
 python alert_server.py   # отдельный процесс; порт ALERT_HTTP_PORT
 ```
+
+Также alert-сервер можно запустить потоком внутри приложения кнопкой
+«Alert-сервер» на вкладке «Обзор» веб-консоли.
 
 .env:
 ```
