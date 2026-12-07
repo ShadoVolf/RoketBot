@@ -16,6 +16,11 @@
     <div class="topbar-status">
       <span class="pill" id="bot-state-pill"><span class="dot"></span><span id="bot-state-text">—</span></span>
       <span class="uptime" id="bot-uptime" title="Время работы бота">—</span>
+      <span class="auth-area">
+        <span class="auth-user" id="auth-user" hidden></span>
+        <button class="btn" id="btn-login-open">Войти</button>
+        <button class="btn" id="btn-logout" hidden>Выйти</button>
+      </span>
     </div>
   </header>
 
@@ -89,6 +94,13 @@
 
     <!-- ================================================= ЛОГИ -->
     <section class="panel" id="panel-logs">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
       <div class="toolbar">
         <select id="log-level">
           <option value="">Все уровни</option>
@@ -109,6 +121,13 @@
 
     <!-- ================================================= МЕТРИКИ -->
     <section class="panel" id="panel-metrics">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
       <div class="cards">
         <div class="card"><div class="card-title">Запросов всего</div><div class="big" id="mt-total">—</div></div>
         <div class="card"><div class="card-title">Пользователей</div><div class="big" id="mt-users">—</div></div>
@@ -150,6 +169,13 @@
 
     <!-- ================================================= ОШИБКИ -->
     <section class="panel" id="panel-errors">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
       <div class="badges" id="err-badges">
         <span class="badge" id="badge-unresolved">нерешённых: —</span>
         <span class="badge crit" id="badge-critical">critical: —</span>
@@ -184,6 +210,13 @@
 
     <!-- ================================================= НАСТРОЙКИ -->
     <section class="panel" id="panel-settings">
+      <div class="panel-lock" hidden>
+        <div class="lock-box">
+          <div class="lock-title">Панель доступна после авторизации</div>
+          <div class="lock-sub">«Обзор» открыт всем; для остальных панелей требуется вход.</div>
+          <button class="btn primary" data-requires-login>Войти</button>
+        </div>
+      </div>
       <div class="notice">Изменения сохраняются в <b id="set-env-path">.env</b> и применяются после перезапуска приложения.</div>
       <div class="settings-grid" id="settings-form"></div>
       <div class="actions-row">
@@ -201,6 +234,26 @@
     <span id="sb-health">—</span>
     <span id="sb-conn">—</span>
   </footer>
+
+  <div class="modal-backdrop" id="login-modal" hidden>
+    <form class="modal" id="login-form" autocomplete="off">
+      <div class="modal-title">Вход в RocketBot Console</div>
+      <div class="modal-hint" id="login-hint"></div>
+      <div class="field" id="login-user-row">
+        <label for="login-user">Логин</label>
+        <input id="login-user" type="text" autocomplete="username">
+      </div>
+      <div class="field">
+        <label for="login-pass">Пароль</label>
+        <input id="login-pass" type="password" autocomplete="current-password">
+      </div>
+      <div class="login-error" id="login-error" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="btn-login-cancel">Отмена</button>
+        <button type="submit" class="btn primary" id="btn-login-submit">Войти</button>
+      </div>
+    </form>
+  </div>
 
   <div class="toast" id="toast" hidden></div>
   <script src="/static/app.js"></script>

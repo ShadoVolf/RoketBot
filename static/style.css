@@ -226,3 +226,45 @@ fieldset legend { font-size: 12px; color: var(--accent); font-weight: 600; paddi
   box-shadow: 0 8px 24px rgba(0,0,0,.45); font-size: 13px;
 }
 .toast.error { border-color: var(--danger); color: var(--danger); }
+
+/* ---------- атрибут hidden поверх display:flex/grid ---------- */
+[hidden] { display: none !important; }
+
+/* ---------- авторизация ---------- */
+.auth-area { display: flex; align-items: center; gap: 8px; }
+.auth-user { color: var(--muted); font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* блокировка защищённых панелей: «Обзор» открыт всем, остальные — после входа */
+.panel { position: relative; }
+.panel-lock {
+  position: absolute; inset: 0; z-index: 10;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(15, 23, 42, .78);
+  border-radius: var(--radius);
+}
+.lock-box { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 20px; }
+.lock-title { font-size: 16px; font-weight: 600; }
+.lock-sub { color: var(--muted); font-size: 13px; line-height: 1.45; max-width: 340px; }
+
+/* окно входа */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 100;
+  background: rgba(5, 10, 22, .72);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  width: min(360px, 92vw);
+  background: var(--bg-panel); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 18px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.5);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.modal-title { font-size: 16px; font-weight: 700; }
+.modal-hint { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.login-error {
+  color: var(--danger); font-size: 13px; line-height: 1.4;
+  background: rgba(239, 68, 68, .1); border: 1px solid var(--danger);
+  border-radius: 8px; padding: 8px 10px;
+}
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.modal .field { margin-bottom: 0; }
