@@ -628,11 +628,11 @@ def create_app(manager: BotManager) -> FastAPI:
         return {"ok": True, "requiresRestart": True, **get_masked_settings()}
 
     @app.post("/api/settings/test-db")
-    async def test_db(payload: dict = Body(default={})): 
+    async def test_db(payload: dict = Body(default={})):X
         return error_log_service.test_mysql_connection(payload.get("values") or {})
 
     @app.post("/api/settings/test-rc")
-    async def test_rc(payload: dict = Body(default={})): 
+    async def test_rc(payload: dict = Body(default={})):X
         raw = get_raw_settings()
         body = payload.get("values") or {}
         rc_url = str(body.get("RC_URL") or raw.get("RC_URL") or "").strip()
@@ -657,7 +657,7 @@ def create_app(manager: BotManager) -> FastAPI:
             }
 
     @app.post("/api/settings/test-llm")
-    async def test_llm(payload: dict = Body(default={})): 
+    async def test_llm(payload: dict = Body(default={})):X
         import urllib.request
         raw = get_raw_settings()
         body = payload.get("values") or {}
