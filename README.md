@@ -30,7 +30,11 @@ Python-бот для [Rocket.Chat](https://rc.morion.com.ru), реализующ
 ```
 main.py             — точка входа: бот (поток опроса Rocket.Chat) + автоматический
                       запуск веб-консоли на собственном HTTP-сервере
-webapp.py           — веб-консоль (FastAPI): REST API, WebSocket, статика
+webapp.py           — веб-консоль (FastAPI): REST API, WebSocket, статика,
+                      защита сессиями (/api/auth/*, middleware)
+auth_service.py     — авторизация веб-консоли: вход по таблице пользователей
+                      MySQL (роль «Администратор» или право Rocket_Chat_Bot)
+                      либо по паролю WEB_UI_PASSWORD из .env, если БД недоступна
 bot_manager.py      — менеджер бота/логов/метрик: цикл бота в фоновом потоке,
                       кольцевой буфер логов, системные метрики, диагностика
 error_log_service.py — журнал ошибок и метрики активности (bot_error_logs,
@@ -223,7 +227,7 @@ LLM_MODEL=google/gemma-4-e4b-it
 
 * **Обзор** — состояние бота (запуск/остановка/перезапуск/диагностика в один
   клик), Rocket.Chat, БД, системные метрики (CPU/память, графики),
-  тест парсера команд;
+  тест парсера команд; **доступна без авторизации**;
 * **Логи** — живой журнал приложения через WebSocket (с фильтрами и поиском);
 * **Метрики** — активность пользователей: команды (intent), средний отклик,
   доля LLM, топ пользователей, почасовая динамика за 24 ч;
@@ -232,14 +236,52 @@ LLM_MODEL=google/gemma-4-e4b-it
 * **Настройки** — просмотр/редактирование `.env` прямо из браузера
   (секреты маскируются), проверки подключений: БД / Rocket.Chat / LLM.
 
+### Авторизация веб-консоли
+
+Панель «Обзор» и её данные (`/api/health`, `/api/bot/status`, `/api/metrics`)
+открыты всем; остальные панели (Логи, Метрики, Ошибки, Настройки),
+управляющие команды и WebSocket `/ws` требуют входа. Логика входа —
+`auth_service.py`, режим выбирается автоматически:
+
+1. **MySQL подключена** — вход по учётным данным из БД:
+   * таблица пользователей `пользователи` (если её нет — пробуется `users`);
+   * доступ даётся пользователям, у которых `Role` (id из `users_roles_id`)
+     указывает на роль с `name = 'Администратор'`, либо любым пользователям,
+     чья роль в `users_roles_data` имеет включённое право
+     `name = 'Rocket_Chat_Bot'` со `Status = 1`;
+   * колонки логина/пароля/роли подбираются автоматически (login, логин,
+     username, ..., password, пароль, ..., Role, роль, role_id, ...);
+     при нестандартной схеме задаются явно через `DB_AUTH_COL_*` в `.env`;
+   * пароли: открытый текст или hex-хеш MD5/SHA-1/SHA-256;
+2. **Соединения с БД нет** — вход по общему паролю `WEB_UI_PASSWORD`
+   из `.env` (логин не запрашивается). Если пароль не задан, вход в этом
+   режиме невозможен.
+
+Сессия: случайный токен в HttpOnly-cookie `rb_session`, живёт
+`WEB_UI_SESSION_HOURS` часов (по умолчанию 12), перезапуск приложения
+сбрасывает сессии. Попытки входа ограничены (не более 8 за минуту с одного
+IP). Все события входа пишутся в журнал консоли (source `web.auth`).
+
+```env
+# WEB_UI_PASSWORD=change-me     # пароль для режима без БД
+WEB_UI_SESSION_HOURS=12
+# DB_AUTH_USERS_TABLE=пользователи
+# DB_AUTH_ROLES_TABLE=users_roles_id
+# DB_AUTH_ROLES_DATA_TABLE=users_roles_data
+# DB_AUTH_ADMIN_ROLE=Администратор
+# DB_AUTH_BOT_FEATURE=Rocket_Chat_Bot
+```
+
 Журнал ошибок и метрики пишутся в основную MySQL-БД; если она недоступна —
 в локальную SQLite (`data/rocketbot_telemetry.db`), поэтому консоль работает
 в любых условиях. Отключить консоль: `WEB_UI_ENABLED=false` в `.env` или
 флаг `--no-web-ui`.
 
-API консоли (для интеграций): `GET /api/health`, `GET /api/bot/status`,
-`POST /api/bot/start|stop|restart|check`, `GET /api/logs`, `GET /api/metrics`,
-`GET /api/errors`, `GET/PUT /api/settings`, WebSocket `/ws`.
+API консоли (для интеграций): `GET /api/auth/me`, `POST /api/auth/login|logout`
+— без сессии; `GET /api/health`, `GET /api/bot/status`, `GET /api/metrics` —
+публичные данные «Обзора»; всё остальное (`POST /api/bot/start|stop|restart|check`,
+`GET/DELETE /api/logs`, `GET /api/errors`, `GET/PUT /api/settings`,
+WebSocket `/ws`) — только с cookie сессии, иначе HTTP 401.
 
 ## HTTP-сервер оповещений от оборудования (эта ветка)
 
