@@ -194,13 +194,13 @@ def _fmt_t(t: float) -> str:
 
 
 def format_profile(prof: dict, title: str, bold: bool = True) -> str:
-    name_head = f"{title}: {prof['name']}"
+    name_head = f"🌡 {title}: {prof['name']}"
     if bold:
-        name_head = f"*{name_head}*"
+        name_head = f"🌡 *{title}: {prof['name']}*"
     head = (f"{name_head}"
-            + (f" (интервал: {prof['interval_name']})" if prof.get("interval_name") else "")
-            + f"\nТочек: {prof['count']}"
-            + (f" | Код: {prof['code']}" if prof.get("code") else ""))
+            + (f" (интервал: `{prof['interval_name']}`)" if prof.get("interval_name") else "")
+            + f"\nТочек: *{prof['count']}*"
+            + (f" · Код: `{prof['code']}`" if prof.get("code") else ""))
     rows = []
     for p in prof["points"]:
         t = p["temperature"]
@@ -236,14 +236,11 @@ def format_profiles_list(res: dict) -> str:
     profiles = res.get("profiles") or []
     if not profiles:
         return "Профилей (температурных интервалов) не найдено."
-    from spec_service import _aligned_table
-    rows = [[str(p["name"]),
-             p["interval_name"] or "—",
-             str(p["count"]),
-             p["preview"] or "—"] for p in profiles]
-    table = _aligned_table(["Профиль", "Интервал", "Точек", "Точки"], rows)
-    head = f"*Профили ({res['count']})*:"
-    tail = ""
+    lines = [f"🌡 *Профили ({res['count']})*:"]
+    for p in profiles:
+        iv = f" ({p['interval_name']})" if p.get("interval_name") else ""
+        pts = f"`{p['preview']}`" if p.get("preview") else "—"
+        lines.append(f"  • *{p['name']}*{iv} · `{p['count']} т.` — {pts}")
     if res["count"] > len(profiles):
-        tail = f"\n… показано {len(profiles)} из {res['count']}, уточните поиск"
-    return head + "\n```\n" + table + "\n```" + tail
+        lines.append(f"  … показано {len(profiles)} из {res['count']}, уточните поиск")
+    return "\n".join(lines)

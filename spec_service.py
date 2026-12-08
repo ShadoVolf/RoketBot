@@ -267,24 +267,53 @@ def format_norms_table(spec: dict, max_rows: Optional[int] = None,
     return _aligned_table(headers, rows)
 
 
+def _fmt_norm_range(n: dict) -> str:
+    mn = _fmt_value(n.get("min"), n.get("round"))
+    mx = _fmt_value(n.get("max"), n.get("round"))
+    if n.get("min") is not None and n.get("max") is not None:
+        return f"`{mn}` … `{mx}`"
+    if n.get("min") is not None:
+        return f"≥ `{mn}`"
+    if n.get("max") is not None:
+        return f"≤ `{mx}`"
+    return "—"
+
+
 def format_spec_message(spec: dict, measured: Optional[dict] = None) -> str:
-    head = (
-        f"*Спецификация {spec['spc']}*"
-        + (f" ({spec['text']})" if spec.get("text") else "")
-        + f"\nТип: {spec.get('type') or '—'}"
-        f" | Номинал: {spec.get('nominal') or '—'}"
-        f" | Профиль: {spec.get('profile') or '—'}"
-        f" | Параметров: {spec['count']}"
-    )
-    table = format_norms_table(spec, SETTINGS.max_rows_in_chat, measured)
-    tail = ""
+    lines = [
+        f"📐 *Спецификация {spec['spc']}*"
+        + (f" ({spec['text']})" if spec.get("text") and spec["text"] != spec["spc"] else ""),
+        f"Тип: *{spec.get('type') or '—'}* · Номинал: `{spec.get('nominal') or '—'}`"
+        f" · Профиль: `{spec.get('profile') or '—'}` · Параметров: *{spec['count']}*",
+    ]
+    numbers = _measured_numbers(measured)[:_MAX_MEASURED_NUMS]
+    shown = spec["norms"][: SETTINGS.max_rows_in_chat]
+    for n in shown:
+        param = n["parameter"]
+        label = n.get("note_mini") or n.get("note") or ""
+        desc = f" — _{label}_" if label and label != param else ""
+        lines.append("")
+        lines.append(f"🔹 *{param}*{desc}")
+        lines.append(f"  • Норма: {_fmt_norm_range(n)}")
+        if numbers and measured:
+            vals = []
+            for num in numbers:
+                v = (measured.get(param) or {}).get(num)
+                if v is not None:
+                    lbl_num = f"N{num}" if str(num).isdigit() else str(num)
+                    vals.append(f"{lbl_num}: `{_fmt_value(v, n.get('round'))}`")
+            if vals:
+                lines.append("  • Замеры: " + " · ".join(vals))
+
     if spec["count"] > SETTINGS.max_rows_in_chat:
-        tail = f"\n… показано {SETTINGS.max_rows_in_chat} из {spec['count']}"
+        lines.append(f"\n… показано {SETTINGS.max_rows_in_chat} из {spec['count']}")
     nums = _measured_numbers(measured)
     if len(nums) > _MAX_MEASURED_NUMS:
-        tail += (f"\n… измерения показаны для первых {_MAX_MEASURED_NUMS} "
-                 f"из {len(nums)} номеров")
-    return head + "\n```\n" + table + "\n```" + tail
+        lines.append(
+            f"… измерения показаны для первых {_MAX_MEASURED_NUMS} "
+            f"из {len(nums)} номеров"
+        )
+    return "\n".join(lines)
 
 
 def format_specs_list(res: dict) -> str:

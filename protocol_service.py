@@ -346,8 +346,14 @@ _PARAM_ALIASES = {
     "Fptp_2": "Fptp/2",
     "C1-2C0": "C1_2C0", "C12C0": "C1_2C0", "C0-C1": "C0_C1", "C0C1": "C0_C1",
     "Rmax_Rmin": "Rmax/Rmin", "RmaxRmin": "Rmax/Rmin",
-    "Tmax": "extr_1", "Tmin": "extr_2", "TurnOver": "TurnOver_1",
+    "Tmax": "extr_1", "T_max": "extr_1", "Tmin": "extr_2", "T_min": "extr_2",
+    "extr_1": "Tmax", "extr_2": "Tmin",
+    "TurnOver": "TurnOver_1", "TurnOver_1": "TurnOver",
+    "Cq": "C1", "C1": "Cq",
+    "L": "L1", "L1": "L",
+    "F": "Fr",
 }
+_PARAM_ALIASES_CI = {k.casefold(): v for k, v in _PARAM_ALIASES.items()}
 
 # Если основная колонка psidata NULL — берём значение из резервной
 _PARAM_FALLBACKS = {
@@ -377,7 +383,9 @@ def _find_col(columns: list[str], name) -> Optional[str]:
 def resolve_param_column(columns: list[str], field_map: dict,
                          param: str, spc_item: Optional[dict] = None) -> Optional[str]:
     """Колонка psidata для параметра спецификации (аналог resolve_param_column)."""
+    field_map_ci = {str(p).casefold(): f for p, f in field_map.items() if p and f}
     reverse = {f: p for p, f in field_map.items() if p and f}
+    reverse_ci = {str(f).casefold(): p for p, f in field_map.items() if p and f}
     candidates: list[str] = []
 
     def _add(x):
@@ -385,15 +393,15 @@ def resolve_param_column(columns: list[str], field_map: dict,
             candidates.append(x)
 
     _add(param)
-    alias = _PARAM_ALIASES.get(param)
-    if alias:
-        _add(alias)
-        _add(field_map.get(alias))
-        _add(reverse.get(alias))
-    field = field_map.get(param)
+    field = field_map.get(param) or field_map_ci.get(str(param).casefold())
     if field:
         _add(field)
-        _add(reverse.get(field))
+        _add(reverse.get(field) or reverse_ci.get(str(field).casefold()))
+    alias = _PARAM_ALIASES.get(param) or _PARAM_ALIASES_CI.get(str(param).casefold())
+    if alias:
+        _add(alias)
+        _add(field_map.get(alias) or field_map_ci.get(str(alias).casefold()))
+        _add(reverse.get(alias) or reverse_ci.get(str(alias).casefold()))
     if spc_item:
         for key in ("Max", "Min", "Use"):
             v = spc_item.get(key)
@@ -806,37 +814,35 @@ def collect_measurements(msk: Optional[str] = None,
 def format_protocol_info(info: dict) -> str:
     if info.get("error"):
         return f"[ERR] {info['error']}"
-    return (
-        f"*Протокол ID {info['id']}* ({info.get('psi_type') or 'ОТК'})\n"
-        f"№: {info.get('protokol_n') or '—'}"
-        f" | МСК {info.get('msk') or '—'}"
-        f" | Спец {info.get('spc') or '—'}\n"
-        f"Дата: {info.get('date') or '—'}"
-        f" | ID замера: {info.get('measure_id') or '—'}"
-        f" | Записей: {info.get('rows', 0)}"
-        + (f"\nНомера: {', '.join(info['numbers'][:15])}"
-           + ("…" if len(info["numbers"]) > 15 else "") if info.get("numbers") else "")
-    )
+    lines = [
+        f"📄 *Протокол ID {info['id']}* ({info.get('psi_type') or 'ОТК'})",
+        f"  • №: `{info.get('protokol_n') or '—'}` · МСК: *{info.get('msk') or '—'}*",
+        f"  • Спец: `{info.get('spc') or '—'}`",
+        f"  • Дата: `{info.get('date') or '—'}` · Замер: `{info.get('measure_id') or '—'}` · Записей: *{info.get('rows', 0)}*",
+    ]
+    if info.get("numbers"):
+        nums = ", ".join(info["numbers"][:15]) + ("…" if len(info["numbers"]) > 15 else "")
+        lines.append(f"  • Номера: `{nums}`")
+    return "\n".join(lines)
 
 
 def format_measure_summary(s: dict) -> str:
     if s.get("error"):
         return f"[ERR] {s['error']}"
-    head = (f"*Замер МСК {s['msk']}*"
-            + (f" (ID {s['measure_id']})" if s.get("measure_id") else ""))
+    head = (f"📏 *Замер МСК {s['msk']}*"
+            + (f" · ID `{s['measure_id']}`" if s.get("measure_id") else ""))
     lines = [
         head,
-        f"Спецификация: {s.get('spc') or '—'} | Дата: {s.get('date') or '—'}",
-        f"Записей: {s.get('count', 0)} | Годных: {s.get('good', 0)}"
-        f" | Брак: {s.get('bad', 0)}",
+        f"  • Спец: `{s.get('spc') or '—'}` · Дата: `{s.get('date') or '—'}`",
+        f"  • Записей: *{s.get('count', 0)}* (✅ годных *{s.get('good', 0)}* · ❌ брак *{s.get('bad', 0)}*)",
     ]
     if s.get("protocol_n"):
-        lines.append(f"Сохранённый протокол: №{s['protocol_n']}")
+        lines.append(f"  • Протокол: №`{s['protocol_n']}`")
     nums = s.get("numbers") or []
     if nums:
-        lines.append("Номера: " + ", ".join(nums[:20])
-                     + ("…" if len(nums) > 20 else ""))
-    lines.append(f"PDF: «протокол pdf мск {s['msk']}»")
+        lines.append("  • Номера: `" + ", ".join(nums[:20])
+                     + ("…" if len(nums) > 20 else "") + "`")
+    lines.append(f"PDF: `протокол pdf мск {s['msk']}`")
     return "\n".join(lines)
 
 
@@ -844,16 +850,15 @@ def format_search_result(res: dict) -> str:
     if res.get("error"):
         return f"[ERR] {res['error']}"
     protocols = res.get("protocols") or []
-    head = f"Найдено протоколов: {res.get('count', 0)}"
+    head = f"📄 *Найдено протоколов: {res.get('count', 0)}*"
     if not protocols:
         return head + "\nПопробуйте другие МСК/дату/тип."
     lines = [head, ""]
     for p in protocols[:50]:
         lines.append(
-            f"  ID {p['id']} | {p['date'] or '—'} | {p['count_items']} шт"
-            f" | МСК {p['msk'] or '—'} | {p['type'] or 'ОТК'}"
-            f" | Спец {p['spc'] or '—'}")
+            f"  • *ID {p['id']}* ({p['type'] or 'ОТК'}) · `{p['date'] or '—'}` · `{p['count_items']} шт`"
+            f" · МСК *{p['msk'] or '—'}* · `{p['spc'] or '—'}`")
     if len(protocols) > 50:
         lines.append(f"  … показаны первые 50 из {len(protocols)}")
-    lines.append("\nPDF по протоколу: «протокол pdf ID <id>»")
+    lines.append("\nPDF: `протокол pdf ID <id>`")
     return "\n".join(lines)
