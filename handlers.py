@@ -241,6 +241,12 @@ class CommandHandler:
     _STAT_MAX_PLOTS = 4
 
     def _do_stat(self, room_id: str, params: dict) -> None:
+        log.info("Команда «статистика» (room %s): МСК=%r, номера=%s, замер=%r, "
+                 "спец=%r, тип=%r, параметры=%s, период=%s..%s, pdf=%s",
+                 room_id, params.get("msk"), params.get("numbers"),
+                 params.get("measure_id"), params.get("spc"), params.get("rtype"),
+                 params.get("fields"), params.get("date_from"),
+                 params.get("date_to"), bool(params.get("pdf")))
         res = stats_service.compute_stats(
             msk=params.get("msk"),
             numbers=params.get("numbers"),
@@ -268,9 +274,15 @@ class CommandHandler:
                      res.get("msk"), len(measures))
             return
         if res.get("error"):
+            log.warning("Статистика: ошибка для room %s — %s (hint: %s, "
+                        "варианты МСК: %s)", room_id, res["error"],
+                        res.get("hint"), res.get("msk_variants") or "нет")
             self.client.send_long(room_id, self._error_text(res))
             return
         msg = stats_service.format_stats_message(res)
+        log.info("Статистика: ответ для room %s готов — секций %d, записей %d, "
+                 "сообщение %d симв.", room_id, len(res.get("sections") or []),
+                 res.get("records") or 0, len(msg))
         if params.get("pdf"):
             key = (params.get("rtype") or params.get("msk")
                    or params.get("spc") or "stat")

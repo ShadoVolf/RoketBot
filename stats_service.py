@@ -31,7 +31,8 @@ import spec_service
 from config import SETTINGS
 from protocol_service import (_PARAM_FALLBACKS, _cell_value, _norm_param_name,
                               build_archive_spc_map, load_spec_row,
-                              resolve_param_column, search_msk_variants)
+                              resolve_param_column, search_msk_fuzzy,
+                              search_msk_variants)
 from spec_resolver import _keys, resolve_spec_name
 
 log = logging.getLogger(__name__)
@@ -171,25 +172,64 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
     sql = (f"SELECT * FROM `{SETTINGS.psidata_table}`{where} "
            f"ORDER BY `N` LIMIT :limit")
     params["limit"] = _MAX_ROWS
+    log.info("psidata: выборка для статистики — условия: %s | параметры: %s",
+             " AND ".join(cond) if cond else "(все строки)",
+             {k: v for k, v in params.items() if k != "limit"})
     try:
         rows = db.fetchall(sql, params)
     except Exception as e:                              # noqa: BLE001
+        log.warning("psidata: ошибка выборки статистики: %s", e)
         return db.db_error(e)
+    log.info("psidata: найдено строк: %d", len(rows))
+    fuzzy: Optional[dict] = None
     if not rows and msk and not numbers and not measure_id and not spc \
             and not spc_names and not date_from and not date_to:
-        variants = search_msk_variants(msk)
+        # точное равенство МСК не нашло — подстрочный и «нечувствительный к
+        # разделителям» поиск («26-6538» должен ловить «26–6538», «26 - 6538»,
+        # «26.6538» и т.п. — написание тире в БД не нормализовано)
+        fuzzy = search_msk_fuzzy(msk)
+        variants = fuzzy["variants"]
+        log.info("psidata: МСК %r точным совпадением не найден; "
+                 "LIKE-шаблоны %s -> варианты: %s", msk,
+                 fuzzy["patterns"], variants[:10] or "нет")
         if len(variants) > 1:
+            log.warning("psidata: подстрока «%s» соответствует нескольким МСК: %s",
+                        msk, ", ".join(variants[:10]))
             return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
                     "msk_variants": variants,
                     "hint": "Укажите МСК точнее, например: "
                             f"«статистика мск {variants[0]}»"}
         if variants:
+            log.info("psidata: для МСК %r выбран вариант «%s», повторная выборка",
+                     msk, variants[0])
             params["msk"] = variants[0]
-            rows = db.fetchall(sql, params)
+            try:
+                rows = db.fetchall(sql, params)
+            except Exception as e:                      # noqa: BLE001
+                log.warning("psidata: ошибка повторной выборки: %s", e)
+                return db.db_error(e)
+            log.info("psidata: повторная выборка по «%s» — строк: %d",
+                     variants[0], len(rows))
     if not rows:
-        return {"error": "В psidata нет записей для заданных условий",
-                "hint": "Пример: статистика мск 456, статистика тип РК450 "
-                        "за 2024, статистика JN4450-JN4455"}
+        searched = (f" (МСК «{msk}»)" if msk else "")
+        log.warning("psidata: статистика — нет записей для заданных условий%s; "
+                    "проверенные LIKE-шаблоны: %s",
+                    searched, (fuzzy or {}).get("patterns") or "—")
+        err = {"error": f"В psidata нет записей для заданных условий{searched}",
+               "hint": "Пример: статистика мск 456, статистика тип РК450 "
+                       "за 2024, статистика JN4450-JN4455"}
+        if msk:
+            # если фаззи-поиск уже выполнялся, его варианты — и есть «похожие»;
+            # иначе (фолбэк не запускался: были номера/спец/период) ищем отдельно
+            close = fuzzy["variants"] if fuzzy is not None \
+                else (search_msk_variants(msk) or [])
+            if close:
+                err["msk_variants"] = close
+                err["hint"] = ("Похожие МСК в psidata: "
+                               + ", ".join(close[:10])
+                               + ". Пример: статистика мск "
+                               + close[0])
+        return err
     return {"rows": rows}
 
 
@@ -425,6 +465,10 @@ def _section_stats(rows: list[dict], fields: Optional[list[str]],
     spc_map = build_archive_spc_map(spec_row)
     spc_meta = spc_meta or {}
     columns = list(first.keys())
+    log.info("Статистика: секция %r (спец. %r) — строк %d, колонок %d, "
+             "параметров спецификации %d, запрошены: %s",
+             spc_raw, spc_name, len(rows), len(columns), len(spc_map),
+             fields or "(по умолчанию Fr/R)")
 
     all_mode = bool(fields and "*" in fields)
     explicit_fields = [f for f in (fields or []) if f and f != "*"]
@@ -488,10 +532,18 @@ def _section_stats(rows: list[dict], fields: Optional[list[str]],
 
             is_fmaxm = req_nk in ("absfmaxfmin", "fmaxm") or _norm_param_name(param_label) in ("absfmaxfmin", "fmaxm")
             if col is None and not is_fmaxm:
+                log.info("Статистика «%s»: параметр %r не найден ни в спецификации, "
+                         "ни в колонках psidata (%s)", spc_name, req,
+                         ", ".join(sorted(columns)[:20]))
                 not_found.append(req)
                 continue
 
             values, oor = _extract_values(rows, param_label, col, field_map)
+            log.info("Статистика «%s»: параметр %r (колонка %s) — значений %d "
+                     "из %d строк%s", spc_name, param_label, col, len(values),
+                     len(rows),
+                     f", отфильтровано {oor} вне [{_TEMP_EXTREMUM_MIN:g}; "
+                     f"+{_TEMP_EXTREMUM_MAX:g}] °C" if oor else "")
             if not values:
                 msg = f"{param_label}: нет корректных значений"
                 if oor:
@@ -601,7 +653,13 @@ def compute_stats(msk: Optional[str] = None,
     Тип из нескольких спецификаций -> секция на каждую спецификацию.
     """
     want_fields = [f for f in (fields or ([field] if field else [])) if f]
+    log.info("Статистика: запрос — МСК=%r, номеров=%d, замер=%r, спец=%r, "
+             "тип=%r, параметры=%s, период=%s..%s",
+             msk, len(numbers or []), measure_id, spc, rtype,
+             want_fields or "(по умолчанию Fr/R)", date_from, date_to)
     if not msk and not numbers and not measure_id and not spc and not rtype:
+        log.warning("Статистика: пустой запрос — не заданы МСК/номера/замер/"
+                    "спецификация/тип")
         return {"error": "Нужны МСК, номера резонаторов, ID замера, "
                          "спецификация или тип резонаторов",
                 "hint": "Пример: статистика мск 456, статистика мск 456 Tmax/Tmin, "
@@ -611,23 +669,30 @@ def compute_stats(msk: Optional[str] = None,
     if rtype:
         t = resolve_type_specs(rtype)
         if t.get("error"):
+            log.warning("Статистика: тип %r не разрешён: %s", rtype, t["error"])
             return t
         spc_names = t["names"]
         type_name = t["type"]
+        log.info("Статистика: тип %r -> спецификации: %s", rtype, spc_names)
     res = _fetch_rows(msk, numbers, measure_id, spc=spc, spc_names=spc_names,
                       date_from=date_from, date_to=date_to)
     if res.get("error"):
+        log.warning("Статистика: выборка не удалась — %s (hint: %s)",
+                    res["error"], res.get("hint"))
         return res
     rows: list[dict] = res["rows"]
     period = bool(date_from or date_to)
     if measure_id is None and not spc and not rtype and not period:
         measures = _choose_measures(rows)
         if measures:
+            log.info("Статистика: МСК %r имеет %d замеров — запрошен выбор",
+                     msk, len(measures))
             return {"choose_measures": measures, "msk": msk,
                     "hint": "Укажите номер замера — статистика считается по "
                             "одному замеру, чтобы не смешивать разные даты"}
 
     field_map = _load_field_map()
+    log.info("Статистика: карта колонок psidata — %d параметров", len(field_map))
     spc_meta = _load_spc_meta()
     grouped: dict[str, list[dict]] = {}
     for r in rows:
@@ -638,6 +703,7 @@ def compute_stats(msk: Optional[str] = None,
     for spc_raw in list(grouped)[:_MAX_SECTIONS]:
         sec = _section_stats(grouped[spc_raw], want_fields, field_map, spc_meta)
         if sec.get("error"):
+            log.warning("Статистика: секция %r — %s", spc_raw, sec["error"])
             errors.append(sec["error"])
             if sec.get("hint"):
                 hints.append(sec["hint"])
@@ -645,10 +711,16 @@ def compute_stats(msk: Optional[str] = None,
         if sec.get("notes"):
             errors.extend(sec["notes"])
         sections.append(sec)
+        log.info("Статистика: секция %r — записей %d, параметры: %s",
+                 spc_raw, sec.get("records", 0),
+                 ", ".join(f"{p}(N={sec['stats'][p]['n']})"
+                           for p in sec.get("order") or []))
     if len(grouped) > _MAX_SECTIONS:
         errors.append(f"Показаны первые {_MAX_SECTIONS} спецификаций из "
                       f"{len(grouped)}")
     if not sections:
+        log.warning("Статистика: ни одной секции не рассчитано — %s",
+                    errors[:3])
         if len(errors) == 1:
             out = {"error": errors[0]}
             if hints:
@@ -658,6 +730,9 @@ def compute_stats(msk: Optional[str] = None,
                 "hint": " | ".join(errors[:3])}
 
     records = sum(s["records"] for s in sections)
+    log.info("Статистика: расчёт завершён — секций %d, записей %d "
+             "(МСК=%r, тип=%r, период=%s..%s)",
+             len(sections), records, msk, type_name or rtype, date_from, date_to)
     return {
         # МСК показываем, только если пользователь его задал
         "msk": msk or "",

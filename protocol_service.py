@@ -104,6 +104,62 @@ def search_msk_variants(partial: str, limit: int = 20) -> list[str]:
             if str(r.get("MSK") or "").strip()]
 
 
+# Не-алфавитно-цифровые символы в МСК (тире en/em, минус, точка, слэш,
+# подчёркивание, пробелы) в БД пишут по-разному — при поиске считаем их
+# «разделителями» и подбираем шаблоны LIKE, не зависящие от их написания.
+_MSK_SEP_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё]+")
+
+
+def _msk_like_patterns(partial: str) -> list[str]:
+    """Прогрессивные LIKE-шаблоны для «неполного» МСК.
+
+    «26-6538» -> ['%26-6538%', '%26_6538%', '%26%6538%'] — сначала точная
+    подстрока, затем тире/разделители как любой ОДИН символ (ловит «26–6538»,
+    «26.6538», «26 6538»), затем любые символы между частями («26 - 6538»).
+    """
+    p = (partial or "").strip()
+    if not p:
+        return []
+    pats = [f"%{p}%"]
+    parts = [s for s in _MSK_SEP_RE.split(p) if s]
+    if len(parts) > 1:
+        pats.append("%" + "_".join(parts) + "%")
+        pats.append("%" + "%".join(parts) + "%")
+    out: list[str] = []
+    for x in pats:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def search_msk_fuzzy(partial: str, limit: int = 20) -> dict:
+    """Поиск МСК, устойчивый к написанию разделителей (тире/пробелы/точки).
+
+    Шаблоны пробуются по очереди (от точной подстроки к «свободной»), найденные
+    МСК объединяются без дубликатов. Возвращает {'variants': [...],
+    'patterns': [...]} — patterns для подробного лога, что пробовали.
+    """
+    pats = _msk_like_patterns(partial)
+    if not pats:
+        return {"variants": [], "patterns": []}
+    found: list[str] = []
+    for pat in pats:
+        try:
+            rows = db.fetchall(
+                f"SELECT DISTINCT `MSK` FROM `{SETTINGS.psidata_table}` "
+                "WHERE `MSK` IS NOT NULL AND `MSK` LIKE :pat "
+                "ORDER BY `MSK` LIMIT :limit",
+                {"pat": pat, "limit": limit})
+        except Exception as e:
+            log.warning("Поиск МСК %r (шаблон %r): %s", partial, pat, e)
+            return {"variants": [], "patterns": pats}
+        for r in rows or []:
+            msk = str(r.get("MSK") or "").strip()
+            if msk and msk not in found:
+                found.append(msk)
+    return {"variants": found, "patterns": pats}
+
+
 def measurements_for_msk(msk: str, limit: int = 30) -> list[dict]:
     """
     Замеры (Measure_ID) для точного МСК — как загрузка после выбора МСК
@@ -734,8 +790,13 @@ def collect_measurements(msk: Optional[str] = None,
             + " AND ".join(cond) + " ORDER BY `N`",
             params)
         if msk and not rows and not numbers:
-            # точный МСК не нашёлся — подстрочный поиск, как в Archive_View
-            variants = search_msk_variants(msk)
+            # точный МСК не нашёлся — подстрочный и «нечувствительный к
+            # разделителям» поиск, как в Archive_View (26–6538, 26 - 6538 и т.п.)
+            fuzzy = search_msk_fuzzy(msk)
+            variants = fuzzy["variants"]
+            log.info("psidata: МСК %r точным совпадением не найден; "
+                     "LIKE-шаблоны %s -> варианты: %s", msk,
+                     fuzzy["patterns"], variants[:10] or "нет")
             if len(variants) > 1:
                 return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
                         "msk_variants": variants,
