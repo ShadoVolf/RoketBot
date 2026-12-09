@@ -1,15 +1,18 @@
-"""
-Расчёт статистики измерений — аналог get_stat / get_archive_statistics
-из Assistant + Statistik (DashBoard_New).
+"""Статистика измерений ПСИ из таблицы psidata (для бота Rocket.Chat).
 
-Источник данных — psidata (ПСИ-замеры; те же таблицы, что у протоколов).
-По каждому параметру спецификации считается: N, вне норм (Min/Max),
-Min/Max, среднее, медиана, СтОткл, выбросы по IQR (1.5x) + сами значения
-(для графика плотности распределения).
-
-Поддерживается фильтр по типу резонаторов (NameR из specification) и по
-периоду (колонка Date). Без явного параметра считаются F/R (Fr и R).
-Если тип объединяет несколько спецификаций — секция на каждую спецификацию.
+Аналог get_stat / get_archive_statistics в DashBoard_New:
+  * выборка по МСК, набору номеров (диапазоны JN4450-JN4460), ID замера,
+    спецификации или типу резонаторов (NameR в `specification`), опционально
+    за период (`Date` в psidata);
+  * если не указан конкретный параметр — считаются F и R (а если их нет в
+    спецификации — все параметры спецификации); поддерживаются также
+    Tmax/Tmin (extr_1/extr_2), Fs, FL, C0, C1/Cq, L1/L, Q, Fmax/Fmin,
+    Rmax/Rmin, Rmax-Rmin, DLD, Fptp, TurnOver и любые параметры psidata/спец.;
+  * для Tmax/Tmin/extr_1/extr_2 значения вне [-60, +150] °C отфильтровываются
+    как служебные/некорректные (как в DashBoard_New build_archive_print_data);
+  * по каждому параметру: N, мин, макс, среднее, медиана, СтОткл (stdev),
+    количество вне норм Min/Max спецификации и выбросы по правилу IQR (1.5x);
+  * если тип объединяет несколько спецификаций — секция на каждую спецификацию.
 
 Бот только читает БД — данные не изменяются (в отличие от модуля
 Статистика DashBoard_New, правки и drop_anomalies остаются в десктопе).
@@ -18,25 +21,37 @@ from __future__ import annotations
 
 import datetime
 import logging
+import math
 import statistics
 import unicodedata
 from typing import Optional
 
 import db
+import spec_service
 from config import SETTINGS
-from protocol_service import (build_archive_spc_map, load_spec_row,
-                              resolve_param_column, search_msk_variants)
-from spec_resolver import _keys
+from protocol_service import (_PARAM_FALLBACKS, _cell_value, _norm_param_name,
+                              build_archive_spc_map, load_spec_row,
+                              resolve_param_column, search_msk_fuzzy,
+                              search_msk_variants)
+from spec_resolver import _keys, resolve_spec_name
 
 log = logging.getLogger(__name__)
 
-STAT_FIELDS = ("Fr", "Fs", "FL", "R", "C0", "C1", "L1", "Q")
+STAT_FIELDS = ("Fr", "Fs", "FL", "R", "C0", "C1", "L1", "Q", "Tmax", "Tmin")
 # параметры по умолчанию, если пользователь не задал параметр: F/R
 DEFAULT_FIELDS = ("Fr", "R")
 _MAX_ROWS = 2000
 _MAX_OUTLIERS_SHOWN = 10
 _MAX_SECTIONS = 10
 _MIN_VALUES_FOR_DENSITY = 5
+# сколько кандидатов МСК проверяем построчно при неоднозначном совпадении
+_MAX_MSK_CANDIDATES = 10
+
+# Температурные экстремумы в psidata (extr_1/extr_2) имеют валидный диапазон
+# [-60, +150] °C — значения вне него считаются отсутствующими/мусорными.
+_TEMP_EXTREMUM_KEYS = frozenset(("tmax", "tmin", "extr1", "extr2"))
+_TEMP_EXTREMUM_MIN = -60.0
+_TEMP_EXTREMUM_MAX = 150.0
 
 
 def _norm_name(s) -> str:
@@ -45,10 +60,22 @@ def _norm_name(s) -> str:
 
 
 def _to_float(v) -> Optional[float]:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return None
+    s = str(v).strip().replace(",", ".")
+    if not s or s.lower() == "no":
+        return None
     try:
-        return float(str(v).replace(",", "."))
+        f = float(s)
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
+
+
+def _is_temp_extremum(name: Optional[str]) -> bool:
+    return _norm_param_name(name) in _TEMP_EXTREMUM_KEYS
 
 
 # ---------------------------------------------------------------- тип (NameR)
@@ -90,6 +117,23 @@ def resolve_type_specs(rtype: str) -> dict:
 
 
 # ------------------------------------------------------------------- выборка
+def _resolve_spc_for_query(spc: str) -> tuple[str, str]:
+    """Разрешить имя спецификации и её Text (с фолбэком по resolve_spec_name)."""
+    spec_row = load_spec_row(spc)
+    if not spec_row:
+        try:
+            resolved = resolve_spec_name(spc, spec_service.load_spec_names())
+            canon = resolved.get("spc")
+            if canon:
+                spc = canon
+                spec_row = load_spec_row(canon)
+        except Exception as e:                          # noqa: BLE001
+            log.warning("resolve_spec_name %r: %s", spc, e)
+    spc_name = str((spec_row or {}).get("Name") or spc)
+    spc_text = str((spec_row or {}).get("Text") or spc_name)
+    return spc_name, spc_text
+
+
 def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                 measure_id: Optional[int], spc: Optional[str] = None,
                 spc_names: Optional[list[str]] = None,
@@ -101,10 +145,11 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
         cond.append("`MSK` = :msk")
         params["msk"] = msk
     if spc:
-        cond.append("(`Spc` = :spc OR `Spc` = :spc_text)")
-        params["spc"] = spc
-        spec_row = load_spec_row(spc)
-        params["spc_text"] = str((spec_row or {}).get("Text") or spc)
+        spc_name, spc_text = _resolve_spc_for_query(spc)
+        cond.append("(`Spc` = :spc OR `Spc` = :spc_text OR `Spc` = :spc_raw)")
+        params["spc"] = spc_name
+        params["spc_text"] = spc_text
+        params["spc_raw"] = spc
     if spc_names:
         uniq = sorted({n for n in spc_names if n})
         ph = ", ".join(f":sp{i}" for i in range(len(uniq)))
@@ -129,26 +174,87 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
     sql = (f"SELECT * FROM `{SETTINGS.psidata_table}`{where} "
            f"ORDER BY `N` LIMIT :limit")
     params["limit"] = _MAX_ROWS
+    log.info("psidata: выборка для статистики — условия: %s | параметры: %s",
+             " AND ".join(cond) if cond else "(все строки)",
+             {k: v for k, v in params.items() if k != "limit"})
     try:
         rows = db.fetchall(sql, params)
     except Exception as e:                              # noqa: BLE001
+        log.warning("psidata: ошибка выборки статистики: %s", e)
         return db.db_error(e)
-    if not rows and msk and not numbers and not measure_id and not spc \
-            and not spc_names and not date_from and not date_to:
-        variants = search_msk_variants(msk)
-        if len(variants) > 1:
-            return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
-                    "msk_variants": variants,
-                    "hint": "Укажите МСК точнее, например: "
-                            f"«статистика мск {variants[0]}»"}
-        if variants:
-            params["msk"] = variants[0]
-            rows = db.fetchall(sql, params)
+    log.info("psidata: найдено строк: %d", len(rows))
+    fuzzy: Optional[dict] = None
+    msk_resolved: Optional[str] = None
+    if not rows and msk:
+        # точное равенство МСК не нашло — подстрочный и «нечувствительный к
+        # разделителям» поиск («26-6538» должен ловить «26–6538», «26 - 6538»,
+        # «26.6538», «26-6538****» и т.п.). Фолбэк применяется и при заданном
+        # замере/номерах/спец/периоде: иначе повторная выборка после выбора
+        # замера промахивалась бы мимо точного совпадения.
+        fuzzy = search_msk_fuzzy(msk)
+        variants = fuzzy["variants"]
+        log.info("psidata: МСК %r точным совпадением не найден; "
+                 "LIKE-шаблоны %s -> варианты: %s", msk,
+                 fuzzy["patterns"], variants[:10] or "нет")
+        picked: Optional[str] = None
+        if len(variants) == 1:
+            picked = variants[0]
+        elif len(variants) > 1:
+            # несколько кандидатов: оставляем те, по которым есть строки
+            # с остальными условиями (замер/номера/спец/период)
+            matched: list[str] = []
+            for cand in variants[:_MAX_MSK_CANDIDATES]:
+                params["msk"] = cand
+                try:
+                    cand_rows = db.fetchall(sql, params)
+                except Exception as e:                  # noqa: BLE001
+                    log.warning("psidata: проверка варианта «%s»: %s", cand, e)
+                    return db.db_error(e)
+                if cand_rows:
+                    matched.append(cand)
+                if len(matched) > 1:
+                    break
+            if len(matched) > 1:
+                log.warning("psidata: подстрока «%s» соответствует нескольким "
+                            "МСК: %s", msk, ", ".join(matched[:10]))
+                return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
+                        "msk_variants": matched,
+                        "hint": "Укажите МСК точнее, например: "
+                                f"«статистика мск {matched[0]}»"}
+            picked = matched[0] if matched else None
+        if picked:
+            msk_resolved = picked
+            log.info("psidata: для МСК %r выбран вариант «%s», повторная выборка",
+                     msk, picked)
+            params["msk"] = picked
+            try:
+                rows = db.fetchall(sql, params)
+            except Exception as e:                      # noqa: BLE001
+                log.warning("psidata: ошибка повторной выборки: %s", e)
+                return db.db_error(e)
+            log.info("psidata: повторная выборка по «%s» — строк: %d",
+                     picked, len(rows))
     if not rows:
-        return {"error": "В psidata нет записей для заданных условий",
-                "hint": "Пример: статистика мск 456, статистика тип РК450 "
-                        "за 2024, статистика JN4450-JN4455"}
-    return {"rows": rows}
+        searched = (f" (МСК «{msk}»)" if msk else "")
+        log.warning("psidata: статистика — нет записей для заданных условий%s; "
+                    "проверенные LIKE-шаблоны: %s",
+                    searched, (fuzzy or {}).get("patterns") or "—")
+        err = {"error": f"В psidata нет записей для заданных условий{searched}",
+               "hint": "Пример: статистика мск 456, статистика тип РК450 "
+                       "за 2024, статистика JN4450-JN4455"}
+        if msk:
+            # если фаззи-поиск уже выполнялся, его варианты — и есть «похожие»;
+            # иначе (фолбэк не запускался: МСК не задан в запросе) ищем отдельно
+            close = fuzzy["variants"] if fuzzy is not None \
+                else (search_msk_variants(msk) or [])
+            if close:
+                err["msk_variants"] = close
+                err["hint"] = ("Похожие МСК в psidata: "
+                               + ", ".join(close[:10])
+                               + ". Пример: статистика мск "
+                               + close[0])
+        return err
+    return {"rows": rows, "msk_resolved": msk_resolved}
 
 
 def _choose_measures(rows: list[dict]) -> Optional[list[dict]]:
@@ -191,7 +297,7 @@ def _param_stats(values: list[float], vmin, vmax, rnd: Optional[int]) -> dict:
         res["out_norm"] += sum(1 for v in values if v > float(vmax))
     if n >= 4:
         try:
-            q1, q2, q3 = statistics.quantiles(values, n=4)
+            q1, _q2, q3 = statistics.quantiles(values, n=4)
         except statistics.StatisticsError:
             q1 = q3 = None
         res["q1"], res["q3"] = q1, q3
@@ -200,11 +306,18 @@ def _param_stats(values: list[float], vmin, vmax, rnd: Optional[int]) -> dict:
             lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
             res["outliers"] = [v for v in values if v < lo or v > hi]
     if rnd is not None:
-        for key in ("min", "max", "mean", "median", "stdev", "q1", "q3"):
+        r_ext = int(rnd)
+        # Для mean/median/stdev сохраняем минимум 2 знака, чтобы Round=0 не обнулял СтОткл
+        r_stat = max(r_ext, 2)
+        for key in ("min", "max"):
             v = res[key]
             if v is not None:
-                res[key] = round(v, int(rnd))
-        res["outliers"] = [round(v, int(rnd)) for v in res["outliers"]]
+                res[key] = round(v, r_ext)
+        for key in ("mean", "median", "stdev", "q1", "q3"):
+            v = res[key]
+            if v is not None:
+                res[key] = round(v, r_stat)
+        res["outliers"] = [round(v, r_ext) for v in res["outliers"]]
     return res
 
 
@@ -222,75 +335,311 @@ def _load_field_map() -> dict[str, str]:
         return {}
 
 
-# Поле psidata -> возможные имена параметра в спецификации (как
-# spc_parameters_list в Statistik/Data.py DashBoard_New: Fr/Fs/FL -> F,
-# C1 -> Cq, L -> L).
-_FIELD_PARAM_ALIASES = {
-    "fr": {"f"}, "fs": {"f"}, "fl": {"f"},
-    "f": {"fr"},
-    "c1": {"cq"}, "cq": {"c1"},
-    "l1": {"l"}, "l": {"l1"},
+def _load_spc_meta() -> dict[str, dict]:
+    """Справочник параметров spc_map_table (для Round/Note параметров с Use=0)."""
+    meta: dict[str, dict] = {}
+    try:
+        for r in spec_service.load_spc_map():
+            param = str(r.get("Parameter_Name") or "").strip()
+            if not param:
+                continue
+            key = _norm_param_name(param)
+            if not key or key in meta:
+                continue
+            try:
+                rnd = int(float(r["Round"])) if r.get("Round") is not None else None
+            except (TypeError, ValueError):
+                rnd = None
+            note = str(r.get("Note_mini") or r.get("Note") or "").strip()
+            meta[key] = {"Parameter": param, "Round": rnd, "Note": note}
+    except Exception as e:                              # noqa: BLE001
+        log.warning("spc_map_table meta: %s", e)
+    return meta
+
+
+# Прямые алиасы имён параметров (нормализованные ключи через _norm_param_name):
+# используются для сопоставления запроса пользователя с spc_map и psidata.
+_DIRECT_ALIASES: dict[str, set[str]] = {
+    "fr": {"f", "fr"},
+    "f": {"fr", "f"},
+    "c1": {"cq", "c1"},
+    "cq": {"c1", "cq"},
+    "l1": {"l", "l1"},
+    "l": {"l1", "l"},
+    "tmax": {"tmax", "extr1"},
+    "extr1": {"tmax", "extr1"},
+    "tmin": {"tmin", "extr2"},
+    "extr2": {"tmin", "extr2"},
+    "turnover": {"turnover", "turnover1"},
+    "turnover1": {"turnover", "turnover1"},
+    "absfmaxfmin": {"absfmaxfmin", "fmaxm"},
+    "fmaxm": {"absfmaxfmin", "fmaxm"},
+    "rmaxrmin": {"rmaxrmin", "rr1"},
+    "rr1": {"rmaxrmin", "rr1"},
+    "rcrb": {"rcrb", "rbrc", "rcrbmax", "rbrbmax"},
 }
+
+# Для FL/Fs: проверяем сначала одноимённые колонки psidata, и только затем F спецификации
+_FREQ_LOAD_ALIASES = {"fl", "fs"}
 
 
 def _field_variants(field: str) -> set[str]:
-    """Имя поля + алиасы имени параметра спецификации."""
-    n = _norm_name(field)
-    return {n} | _FIELD_PARAM_ALIASES.get(n, set())
+    """Нормализованные варианты имени параметра для поиска в spc_map."""
+    nk = _norm_param_name(field)
+    nf = _norm_name(field)
+    out = {nk, nf}
+    out |= _DIRECT_ALIASES.get(nk, set())
+    return {x for x in out if x}
+
+
+def _match_spc_item(field: str, spc_map: list[dict]) -> Optional[dict]:
+    """Найти параметр в spc_map (сначала точное совпадение, затем прямой алиас)."""
+    if not spc_map:
+        return None
+    f_cf = str(field or "").strip().casefold()
+    f_nk = _norm_param_name(field)
+    for item in spc_map:
+        p = str(item.get("Parameter") or "").strip()
+        if p.casefold() == f_cf:
+            return item
+    # Защита от путаницы Rmax-Rmin vs Rmax/Rmin (у обоих _norm_param_name == 'rmaxrmin')
+    for item in spc_map:
+        p = str(item.get("Parameter") or "").strip()
+        p_cf = p.casefold()
+        if ("-" in f_cf or "/" in f_cf) and ("-" in p_cf or "/" in p_cf):
+            if ("-" in f_cf) != ("-" in p_cf):
+                continue
+        if _norm_param_name(p) == f_nk and f_nk:
+            return item
+    variants = _DIRECT_ALIASES.get(f_nk, set())
+    if variants:
+        for item in spc_map:
+            if _norm_param_name(item.get("Parameter")) in variants:
+                return item
+    return None
+
+
+def _extract_values(rows: list[dict], param: str, col: Optional[str],
+                    field_map: dict[str, str]) -> tuple[list[float], int]:
+    """Извлечь числовые значения параметра (с учётом Fmaxm и диапазона Tmax/Tmin).
+
+    Возвращает (values, filtered_out_of_range_count).
+    """
+    is_temp = _is_temp_extremum(param) or (col is not None and _is_temp_extremum(col))
+    is_fmaxm = _norm_param_name(param) in ("absfmaxfmin", "fmaxm")
+    fmax_col = fmin_col = None
+    if is_fmaxm and rows:
+        cols = list(rows[0].keys())
+        fmax_col = resolve_param_column(cols, field_map, "Fmax")
+        fmin_col = resolve_param_column(cols, field_map, "Fmin")
+
+    values: list[float] = []
+    out_of_range = 0
+    for r in rows:
+        raw = _cell_value(r, param, col) if col is not None else None
+        if raw is None and is_fmaxm and (fmax_col or fmin_col):
+            a = abs(_to_float(r.get(fmax_col)) or 0.0) if fmax_col else 0.0
+            b = abs(_to_float(r.get(fmin_col)) or 0.0) if fmin_col else 0.0
+            if (fmax_col and _to_float(r.get(fmax_col)) is not None) or (
+                fmin_col and _to_float(r.get(fmin_col)) is not None
+            ):
+                raw = max(a, b)
+        f = _to_float(raw)
+        if f is None:
+            continue
+        if is_temp and (f < _TEMP_EXTREMUM_MIN or f > _TEMP_EXTREMUM_MAX):
+            out_of_range += 1
+            continue
+        values.append(f)
+    return values, out_of_range
+
+
+def _available_psidata_params(columns: list[str], field_map: dict[str, str]) -> list[str]:
+    """Подсказка по доступным измерительным параметрам psidata."""
+    reverse = {str(f).casefold(): p for p, f in field_map.items() if p and f}
+    skip = {"id", "measure_id", "msk", "spc", "n", "position", "date", "time",
+            "status", "status2", "operator", "file", "machinetype",
+            "machine_serial", "machine_call_date", "poverka", "pmi", "ko", "ko_f"}
+    out: list[str] = []
+    for c in columns:
+        cl = str(c).strip().casefold()
+        if cl in skip:
+            continue
+        if cl == "extr_1":
+            label = "Tmax"
+        elif cl == "extr_2":
+            label = "Tmin"
+        elif cl == "turnover_1":
+            label = "TurnOver"
+        else:
+            label = reverse.get(cl, str(c))
+        if label not in out:
+            out.append(label)
+    return out
 
 
 def _section_stats(rows: list[dict], fields: Optional[list[str]],
-                   field_map: dict[str, str]) -> dict:
+                   field_map: dict[str, str],
+                   spc_meta: Optional[dict[str, dict]] = None) -> dict:
     """Статистика одной группы строк (одна спецификация)."""
     first = rows[0]
     spc_raw = str(first.get("Spc") or "")
     spec_row = load_spec_row(spc_raw)
     spc_name = str((spec_row or {}).get("Name") or spc_raw)
     spc_map = build_archive_spc_map(spec_row)
-    if not spc_map:
-        return {"error": f"Не удалось получить нормы спецификации {spc_name or '—'}",
-                "hint": "Проверьте название: спецификация <код>"}
-
-    want: Optional[set[str]] = None
-    if fields:
-        want = set().union(*(_field_variants(f) for f in fields))
-    else:
-        # по умолчанию F/R; если в спецификации таких нет — все параметры
-        avail = {_norm_name(i["Parameter"]) for i in spc_map}
-        want = set().union(*(_field_variants(f) for f in DEFAULT_FIELDS))
-        if not (avail & want):
-            want = None
-
+    spc_meta = spc_meta or {}
     columns = list(first.keys())
+    log.info("Статистика: секция %r (спец. %r) — строк %d, колонок %d, "
+             "параметров спецификации %d, запрошены: %s",
+             spc_raw, spc_name, len(rows), len(columns), len(spc_map),
+             fields or "(по умолчанию Fr/R)")
+
+    all_mode = bool(fields and "*" in fields)
+    explicit_fields = [f for f in (fields or []) if f and f != "*"]
+
+    if not spc_map and not explicit_fields:
+        # Спецификация не найдена в `specification` — считаем базовые F/R из psidata
+        explicit_fields = list(DEFAULT_FIELDS)
+
     stats: dict[str, dict] = {}
     order: list[str] = []
-    for item in spc_map:
-        param = item["Parameter"]
-        if want is not None and _norm_name(param) not in want:
-            continue
-        col = resolve_param_column(columns, field_map, param, item)
-        if col is None:
-            continue
-        values = []
-        for r in rows:
-            f = _to_float(r.get(col))
-            if f is not None:
-                values.append(f)
-        if not values:
-            continue
-        order.append(param)
-        stats[param] = _param_stats(values, item.get("Min"), item.get("Max"),
-                                    item.get("Round"))
-        stats[param]["norm_min"] = item.get("Min")
-        stats[param]["norm_max"] = item.get("Max")
+    no_data: list[str] = []
+    not_found: list[str] = []
 
-    if want and not stats:
-        known = ", ".join(sorted({i["Parameter"] for i in spc_map}))
-        return {"error": f"Параметры {', '.join(fields or [])} не найдены "
-                         f"в спецификации {spc_name or '—'}",
-                "hint": f"Доступные параметры: {known}" if known else None}
+    def _add_stat(param_name: str, values: list[float], vmin, vmax, rnd, note: str = ""):
+        if param_name in stats:
+            return
+        order.append(param_name)
+        st = _param_stats(values, vmin, vmax, rnd)
+        st["norm_min"] = vmin
+        st["norm_max"] = vmax
+        st["has_norm"] = (vmin is not None or vmax is not None)
+        if note and note != param_name:
+            st["note"] = note
+        stats[param_name] = st
+
+    if explicit_fields:
+        for req in explicit_fields:
+            req_nk = _norm_param_name(req)
+            item = _match_spc_item(req, spc_map)
+            col: Optional[str] = None
+            param_label = req
+            vmin = vmax = rnd = None
+            note = ""
+
+            # Для FL/Fs проверяем, есть ли в psidata отдельная колонка FL/Fs с данными,
+            # чтобы запрос по FL не подменялся колонкой Fr от параметра F.
+            if item is None and req_nk in _FREQ_LOAD_ALIASES:
+                direct_col = resolve_param_column(columns, field_map, req, None)
+                if direct_col is not None:
+                    vals_direct, oor = _extract_values(rows, req, direct_col, field_map)
+                    if vals_direct:
+                        meta = spc_meta.get(req_nk) or {}
+                        _add_stat(meta.get("Parameter") or req, vals_direct,
+                                  None, None, meta.get("Round"), meta.get("Note", ""))
+                        continue
+                # Фолбэк на параметр F спецификации (когда LoadType != SERIES хранит FL в F)
+                item = _match_spc_item("F", spc_map)
+
+            if item is not None:
+                param_label = item["Parameter"]
+                col = resolve_param_column(columns, field_map, param_label, item)
+                vmin, vmax, rnd = item.get("Min"), item.get("Max"), item.get("Round")
+                note = str(item.get("Note_mini") or item.get("Note") or "")
+            else:
+                col = resolve_param_column(columns, field_map, req, None)
+                meta = spc_meta.get(req_nk) or {}
+                if meta:
+                    param_label = meta.get("Parameter") or req
+                    rnd = meta.get("Round")
+                    note = meta.get("Note", "")
+
+            is_fmaxm = req_nk in ("absfmaxfmin", "fmaxm") or _norm_param_name(param_label) in ("absfmaxfmin", "fmaxm")
+            if col is None and not is_fmaxm:
+                log.info("Статистика «%s»: параметр %r не найден ни в спецификации, "
+                         "ни в колонках psidata (%s)", spc_name, req,
+                         ", ".join(sorted(columns)[:20]))
+                not_found.append(req)
+                continue
+
+            values, oor = _extract_values(rows, param_label, col, field_map)
+            log.info("Статистика «%s»: параметр %r (колонка %s) — значений %d "
+                     "из %d строк%s", spc_name, param_label, col, len(values),
+                     len(rows),
+                     f", отфильтровано {oor} вне [{_TEMP_EXTREMUM_MIN:g}; "
+                     f"+{_TEMP_EXTREMUM_MAX:g}] °C" if oor else "")
+            if not values:
+                msg = f"{param_label}: нет корректных значений"
+                if oor:
+                    msg += f" (отфильтровано {oor} вне [{_TEMP_EXTREMUM_MIN:g}; +{_TEMP_EXTREMUM_MAX:g}] °C)"
+                no_data.append(msg)
+                continue
+            _add_stat(param_label, values, vmin, vmax, rnd, note)
+    else:
+        # Без явных параметров -> F и R (или все параметры спецификации, если F/R отсутствуют)
+        if all_mode:
+            target_items = list(spc_map)
+        else:
+            default_variants = set().union(*(_field_variants(f) for f in DEFAULT_FIELDS))
+            target_items = [
+                it for it in spc_map
+                if _norm_param_name(it["Parameter"]) in default_variants
+                or _norm_name(it["Parameter"]) in default_variants
+            ]
+            if not target_items:
+                target_items = list(spc_map)
+        for item in target_items:
+            param = item["Parameter"]
+            col = resolve_param_column(columns, field_map, param, item)
+            is_fmaxm = _norm_param_name(param) in ("absfmaxfmin", "fmaxm")
+            if col is None and not is_fmaxm:
+                continue
+            values, _ = _extract_values(rows, param, col, field_map)
+            if not values:
+                continue
+            note = str(item.get("Note_mini") or item.get("Note") or "")
+            _add_stat(param, values, item.get("Min"), item.get("Max"),
+                      item.get("Round"), note)
+        if all_mode:
+            for extra in ("Tmax", "Tmin"):
+                if any(_norm_param_name(p) in _DIRECT_ALIASES.get(extra.lower(), {extra.lower()}) for p in stats):
+                    continue
+                col = resolve_param_column(columns, field_map, extra, None)
+                if col is None:
+                    continue
+                values, _ = _extract_values(rows, extra, col, field_map)
+                if not values:
+                    continue
+                meta = spc_meta.get(_norm_param_name(extra)) or {}
+                _add_stat(meta.get("Parameter") or extra, values, None, None,
+                          meta.get("Round"), meta.get("Note", ""))
+
+    if explicit_fields and not stats:
+        if no_data and not not_found:
+            return {"error": f"Нет данных для расчёта ({spc_name or '—'}): " + "; ".join(no_data)}
+        known_spc = sorted({i["Parameter"] for i in spc_map})
+        known_psi = _available_psidata_params(columns, field_map)[:18]
+        parts = []
+        if not_found:
+            parts.append(f"Параметры {', '.join(not_found)} не найдены "
+                         f"в спецификации {spc_name or '—'} и в psidata")
+        if no_data:
+            parts.append("; ".join(no_data))
+        hints = []
+        if known_spc:
+            hints.append(f"В спецификации: {', '.join(known_spc)}")
+        if known_psi:
+            hints.append(f"В psidata: {', '.join(known_psi)}")
+        return {"error": "; ".join(parts) or "Не удалось найти запрошенные параметры",
+                "hint": " | ".join(hints) if hints else None}
     if not stats:
         return {"error": "Нет числовых значений ни по одному параметру"}
+
+    section_notes: list[str] = []
+    if not_found:
+        section_notes.append(f"Не найдены в выборке ({spc_name or '—'}): {', '.join(not_found)}")
+    if no_data:
+        section_notes.extend(f"{spc_name or '—'}: {m}" for m in no_data)
 
     good = sum(1 for r in rows
                if str(r.get("Status2") or "").strip().lower() == "good")
@@ -306,6 +655,7 @@ def _section_stats(rows: list[dict], fields: Optional[list[str]],
         "numbers": [n for n in (str(r.get("N") or "").strip() for r in rows) if n],
         "order": order,
         "stats": stats,
+        "notes": section_notes,
     }
 
 
@@ -319,7 +669,7 @@ def compute_stats(msk: Optional[str] = None,
                   date_from: Optional[str] = None,
                   date_to: Optional[str] = None) -> dict:
     """
-    Статистика ПСИ-измерений по параметрам спецификации.
+    Статистика ПСИ-измерений по параметрам спецификации и таблицы psidata.
 
     Выборка: МСК / номера резонаторов / ID замера / спецификация /
     тип резонаторов (NameR), опционально за период (date_from..date_to,
@@ -327,34 +677,55 @@ def compute_stats(msk: Optional[str] = None,
     Тип из нескольких спецификаций -> секция на каждую спецификацию.
     """
     want_fields = [f for f in (fields or ([field] if field else [])) if f]
+    log.info("Статистика: запрос — МСК=%r, номеров=%d, замер=%r, спец=%r, "
+             "тип=%r, параметры=%s, период=%s..%s",
+             msk, len(numbers or []), measure_id, spc, rtype,
+             want_fields or "(по умолчанию Fr/R)", date_from, date_to)
     if not msk and not numbers and not measure_id and not spc and not rtype:
+        log.warning("Статистика: пустой запрос — не заданы МСК/номера/замер/"
+                    "спецификация/тип")
         return {"error": "Нужны МСК, номера резонаторов, ID замера, "
                          "спецификация или тип резонаторов",
-                "hint": "Пример: статистика мск 456, статистика тип РК450 "
-                        "за 2024, статистика JN4450-JN4460, "
-                        "статистика по спецификации РК507-98,415М-220"}
+                "hint": "Пример: статистика мск 456, статистика мск 456 Tmax/Tmin, "
+                        "статистика тип РК450 за 2024, статистика JN4450-JN4460"}
     spc_names: Optional[list[str]] = None
     type_name: Optional[str] = None
     if rtype:
         t = resolve_type_specs(rtype)
         if t.get("error"):
+            log.warning("Статистика: тип %r не разрешён: %s", rtype, t["error"])
             return t
         spc_names = t["names"]
         type_name = t["type"]
+        log.info("Статистика: тип %r -> спецификации: %s", rtype, spc_names)
     res = _fetch_rows(msk, numbers, measure_id, spc=spc, spc_names=spc_names,
                       date_from=date_from, date_to=date_to)
     if res.get("error"):
+        log.warning("Статистика: выборка не удалась — %s (hint: %s)",
+                    res["error"], res.get("hint"))
         return res
     rows: list[dict] = res["rows"]
+    msk_resolved: Optional[str] = res.get("msk_resolved")
+    if msk_resolved and msk_resolved != msk:
+        # вариант, реально записанный в psidata («26-6538****» и т.п.), —
+        # используем его дальше и показываем пользователю
+        log.info("Статистика: МСК %r разрешён как «%s» (значение в psidata)",
+                 msk, msk_resolved)
+        msk = msk_resolved
     period = bool(date_from or date_to)
     if measure_id is None and not spc and not rtype and not period:
         measures = _choose_measures(rows)
         if measures:
+            log.info("Статистика: МСК %r имеет %d замеров — запрошен выбор",
+                     msk, len(measures))
             return {"choose_measures": measures, "msk": msk,
+                    "msk_resolved": msk_resolved,
                     "hint": "Укажите номер замера — статистика считается по "
                             "одному замеру, чтобы не смешивать разные даты"}
 
     field_map = _load_field_map()
+    log.info("Статистика: карта колонок psidata — %d параметров", len(field_map))
+    spc_meta = _load_spc_meta()
     grouped: dict[str, list[dict]] = {}
     for r in rows:
         grouped.setdefault(str(r.get("Spc") or "").strip(), []).append(r)
@@ -362,17 +733,26 @@ def compute_stats(msk: Optional[str] = None,
     errors: list[str] = []
     hints: list[str] = []
     for spc_raw in list(grouped)[:_MAX_SECTIONS]:
-        sec = _section_stats(grouped[spc_raw], want_fields, field_map)
+        sec = _section_stats(grouped[spc_raw], want_fields, field_map, spc_meta)
         if sec.get("error"):
+            log.warning("Статистика: секция %r — %s", spc_raw, sec["error"])
             errors.append(sec["error"])
             if sec.get("hint"):
                 hints.append(sec["hint"])
             continue
+        if sec.get("notes"):
+            errors.extend(sec["notes"])
         sections.append(sec)
+        log.info("Статистика: секция %r — записей %d, параметры: %s",
+                 spc_raw, sec.get("records", 0),
+                 ", ".join(f"{p}(N={sec['stats'][p]['n']})"
+                           for p in sec.get("order") or []))
     if len(grouped) > _MAX_SECTIONS:
         errors.append(f"Показаны первые {_MAX_SECTIONS} спецификаций из "
                       f"{len(grouped)}")
     if not sections:
+        log.warning("Статистика: ни одной секции не рассчитано — %s",
+                    errors[:3])
         if len(errors) == 1:
             out = {"error": errors[0]}
             if hints:
@@ -382,6 +762,9 @@ def compute_stats(msk: Optional[str] = None,
                 "hint": " | ".join(errors[:3])}
 
     records = sum(s["records"] for s in sections)
+    log.info("Статистика: расчёт завершён — секций %d, записей %d "
+             "(МСК=%r, тип=%r, период=%s..%s)",
+             len(sections), records, msk, type_name or rtype, date_from, date_to)
     return {
         # МСК показываем, только если пользователь его задал
         "msk": msk or "",
@@ -414,39 +797,6 @@ def format_period(period_from: Optional[str], period_to: Optional[str]) -> str:
     return f"{fr} — {to}"
 
 
-def format_stats_message(res: dict) -> str:
-    """Таблица статистики для чата (моноширинная, в code fence)."""
-    if res.get("error"):
-        return f"[ERR] {res['error']}"
-    title = "*Статистика измерений (ПСИ)*"
-    head_parts = []
-    if res.get("rtype"):
-        head_parts.append(f"Тип: {res['rtype']}")
-    if res.get("msk"):
-        head_parts.append(f"МСК: {res['msk']}")
-    period = format_period(res.get("period_from"), res.get("period_to"))
-    if period:
-        head_parts.append(f"Период: {period}")
-    lines = [title]
-    if head_parts:
-        lines.append(" | ".join(head_parts))
-    lines.append(f"Записей всего: {res.get('records')}"
-                 + (" (выборка ограничена)" if res.get("truncated") else ""))
-    for sec in res.get("sections") or []:
-        lines.append("")
-        lines.extend(_format_section(sec))
-    notes = res.get("notes")
-    if notes:
-        lines.append("")
-        for n in notes:
-            lines.append(f"· {n}")
-    lines.append("")
-    lines.append("Замер: ПСИ (psidata). Выбросы — по IQR (1.5x), "
-                 "вне норм — относительно Min/Max спецификации. "
-                 "Без параметра считаются F/R.")
-    return "\n".join(lines)
-
-
 def _fmt(v) -> str:
     if v is None:
         return "—"
@@ -457,42 +807,111 @@ def _fmt(v) -> str:
     return str(v)
 
 
+def _fmt_norm_badge(s: dict) -> str:
+    mn = s.get("norm_min")
+    mx = s.get("norm_max")
+    if mn is not None and mx is not None:
+        return f"`норма: {_fmt(mn)} … {_fmt(mx)}`"
+    if mn is not None:
+        return f"`норма: ≥ {_fmt(mn)}`"
+    if mx is not None:
+        return f"`норма: ≤ {_fmt(mx)}`"
+    return "_норма не задана_"
+
+
+def format_stats_message(res: dict) -> str:
+    """Компактный карточный вывод статистики (читается на телефоне и ПК)."""
+    if res.get("error"):
+        return f"[ERR] {res['error']}"
+    title = "📊 *Статистика измерений (ПСИ)*"
+    head_parts = []
+    if res.get("rtype"):
+        head_parts.append(f"Тип: *{res['rtype']}*")
+    if res.get("msk"):
+        head_parts.append(f"МСК: *{res['msk']}*")
+    period = format_period(res.get("period_from"), res.get("period_to"))
+    if period:
+        head_parts.append(f"Период: `{period}`")
+    lines = [title]
+    if head_parts:
+        lines.append(" · ".join(head_parts))
+    lines.append(
+        f"Записей всего: *{res.get('records')}*"
+        + (" _(выборка ограничена)_" if res.get("truncated") else "")
+    )
+    sections = res.get("sections") or []
+    for idx, sec in enumerate(sections):
+        lines.append("")
+        if idx > 0:
+            lines.append("────────────────────")
+        lines.extend(_format_section(sec))
+    notes = res.get("notes")
+    if notes:
+        lines.append("")
+        for n in notes:
+            lines.append(f"⚠️ {n}")
+    lines.append("")
+    lines.append(
+        "ℹ️ _ПСИ (psidata). Выбросы — по IQR (1.5×), "
+        "вне норм — по Min/Max спецификации. Без параметра считаются F/R._"
+    )
+    return "\n".join(lines)
+
+
 def _format_section(sec: dict) -> list[str]:
-    lines = []
-    sub = [f"Спецификация: {sec.get('spc') or '—'}"]
+    lines: list[str] = []
+    sub = [f"📋 *{sec.get('spc') or '—'}*"]
     if sec.get("measure_id"):
-        sub.append(f"Замер: {sec['measure_id']}")
+        sub.append(f"замер `{sec['measure_id']}`")
     if sec.get("date"):
-        sub.append(f"Дата: {sec['date']}")
+        sub.append(f"`{sec['date']}`")
     if sec.get("msk_count", 0) > 1:
-        sub.append(f"МСК в выборке: {sec['msk_count']}")
-    lines.append(" | ".join(sub))
-    lines.append(f"Записей: {sec.get('records')} "
-                 f"(годных {sec.get('good')}, брак {sec.get('bad')})")
-    lines.append("```")
-    headers = ["Параметр", "N", "Мин", "Макс", "Среднее", "Медиана",
-               "СтОткл", "Вне норм", "Выбросы IQR"]
-    rows = []
+        sub.append(f"МСК: *{sec['msk_count']}*")
+    lines.append(" · ".join(sub))
+    lines.append(
+        f"Записей: *{sec.get('records')}* "
+        f"(✅ годных *{sec.get('good')}* · ❌ брак *{sec.get('bad')}*)"
+    )
+
     for param in sec.get("order") or []:
         s = sec["stats"][param]
-        norms = ""
-        if s.get("norm_min") is not None or s.get("norm_max") is not None:
-            norms = f" [{_fmt(s.get('norm_min'))}…{_fmt(s.get('norm_max'))}]"
-        outliers = ", ".join(_fmt(v) for v in s["outliers"][:_MAX_OUTLIERS_SHOWN])
-        if len(s["outliers"]) > _MAX_OUTLIERS_SHOWN:
-            outliers += f" (+{len(s['outliers']) - _MAX_OUTLIERS_SHOWN})"
-        rows.append([
-            f"{param}{norms}", str(s["n"]), _fmt(s["min"]), _fmt(s["max"]),
-            _fmt(s["mean"]), _fmt(s["median"]), _fmt(s["stdev"]),
-            str(s["out_norm"]), outliers or "—",
-        ])
-    lines.extend(_aligned_table(headers, rows))
-    lines.append("```")
+        norm_badge = _fmt_norm_badge(s)
+        note = s.get("note")
+        label = f"🔹 *{param}*" + (f" _{note}_" if note else "")
+        lines.append("")
+        lines.append(f"{label}  {norm_badge}")
+
+        n_val = s.get("n") or 0
+        if s.get("has_norm"):
+            out_n = s.get("out_norm") or 0
+            if out_n == 0:
+                norm_status = "✅ *0*"
+            else:
+                pct = (out_n / n_val * 100.0) if n_val else 0.0
+                norm_status = f"⚠️ *{out_n}* ({pct:.1f}%)"
+            lines.append(f"  • N: *{n_val}* · Вне норм: {norm_status}")
+        else:
+            lines.append(f"  • N: *{n_val}*")
+
+        lines.append(f"  • Мин / Макс: `{_fmt(s.get('min'))}` … `{_fmt(s.get('max'))}`")
+        lines.append(
+            f"  • Среднее: `{_fmt(s.get('mean'))}` · "
+            f"Медиана: `{_fmt(s.get('median'))}` · "
+            f"СтОткл: `{_fmt(s.get('stdev'))}`"
+        )
+        outliers = s.get("outliers") or []
+        if outliers:
+            out_str = ", ".join(_fmt(v) for v in outliers[:_MAX_OUTLIERS_SHOWN])
+            if len(outliers) > _MAX_OUTLIERS_SHOWN:
+                out_str += f" (+{len(outliers) - _MAX_OUTLIERS_SHOWN})"
+            lines.append(f"  • Выбросы IQR: `{out_str}`")
+        else:
+            lines.append("  • Выбросы IQR: нет")
     return lines
 
 
 def _aligned_table(headers: list[str], rows: list[list[str]]) -> list[str]:
-    """Моноширинная таблица с │-разделителями (для code fence)."""
+    """Моноширинная таблица с │-разделителями (сохранена для совместимости)."""
     widths = [len(h) for h in headers]
     for row in rows:
         for i, cell in enumerate(row):

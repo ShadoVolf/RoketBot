@@ -37,7 +37,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
   • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
-  • `статистика мск 456 [FL]` — статистика измерений ПСИ (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам); без параметра — F/R; + график плотности распределения
+  • `статистика мск 456 [Tmax/Tmin | FL | C0 | Rmax-Rmin | все]` — статистика измерений ПСИ (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам); без параметра — F/R; + график плотности распределения
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
@@ -241,6 +241,12 @@ class CommandHandler:
     _STAT_MAX_PLOTS = 4
 
     def _do_stat(self, room_id: str, params: dict) -> None:
+        log.info("Команда «статистика» (room %s): МСК=%r, номера=%s, замер=%r, "
+                 "спец=%r, тип=%r, параметры=%s, период=%s..%s, pdf=%s",
+                 room_id, params.get("msk"), params.get("numbers"),
+                 params.get("measure_id"), params.get("spc"), params.get("rtype"),
+                 params.get("fields"), params.get("date_from"),
+                 params.get("date_to"), bool(params.get("pdf")))
         res = stats_service.compute_stats(
             msk=params.get("msk"),
             numbers=params.get("numbers"),
@@ -259,18 +265,31 @@ class CommandHandler:
                 lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
                              f" | {mm['date'] or '—'} | записей {mm['count']}")
             self.client.send_long(room_id, "\n".join(lines))
+            pending_params = {k: v for k, v in params.items()
+                              if k not in ("measure_id", "spc")}
+            # сохраняем разрешённый вариант МСК (как он записан в psidata,
+            # например «26-6538****»): иначе повторная выборка после выбора
+            # замера снова промахнётся мимо точного совпадения
+            if res.get("msk_resolved"):
+                pending_params["msk"] = res["msk_resolved"]
             self._pending[room_id] = {
                 "kind": "stat_measure",
                 "options": [mm["measure_id"] for mm in measures],
-                "params": {k: v for k, v in params.items()
-                           if k not in ("measure_id", "spc")}}
-            log.info("Статистика МСК %s: %d замеров → ожидание выбора",
-                     res.get("msk"), len(measures))
+                "params": pending_params}
+            log.info("Статистика МСК %s (в psidata: %s): %d замеров → "
+                     "ожидание выбора", params.get("msk"),
+                     res.get("msk_resolved") or params.get("msk"), len(measures))
             return
         if res.get("error"):
+            log.warning("Статистика: ошибка для room %s — %s (hint: %s, "
+                        "варианты МСК: %s)", room_id, res["error"],
+                        res.get("hint"), res.get("msk_variants") or "нет")
             self.client.send_long(room_id, self._error_text(res))
             return
         msg = stats_service.format_stats_message(res)
+        log.info("Статистика: ответ для room %s готов — секций %d, записей %d, "
+                 "сообщение %d симв.", room_id, len(res.get("sections") or []),
+                 res.get("records") or 0, len(msg))
         if params.get("pdf"):
             key = (params.get("rtype") or params.get("msk")
                    or params.get("spc") or "stat")

@@ -79,7 +79,8 @@ INTENTS: dict[str, dict] = {
                    "spc": "str (спецификация — агрегат по всем её МСК)",
                    "rtype": "str (тип резонаторов, например РК450)",
                    "fields": "list[str] (параметры: Fr, Fs, FL, R, C0, C1, "
-                             "L1, Q — или имена параметров спецификации; "
+                             "L1, Q, Tmax, Tmin, Fmax, Fmin, Rmax, Rmin, Rmax-Rmin "
+                             "или имена параметров спецификации, либо [\"*\"] для всех; "
                              "если не задано, считаются Fr и R)",
                    "field": "str (одиночный параметр, как fields из 1 шт.)",
                    "date_from": "str ISO YYYY-MM-DD (начало периода)",
@@ -101,7 +102,7 @@ _SYSTEM_PROMPT = """Ты — парсер команд ассистента по
   * Номера резонаторов вида «JN4450-JN4455» разворачивай в список JN4450...JN4455.
   * Коды спецификаций сохраняй как есть («РК507-98,415М-220» -> spc="РК507-98,415М-220").
   * Тип измерения: «ПСИ» или «ОТК» (psi_type). Если не сказано — не указывай.
-  * Параметр статистики: Fr, Fs, FL, R, C0, C1, L1, Q или имя параметра спецификации.
+  * Параметр статистики: Fr, Fs, FL, R, C0, C1, L1, Q, Tmax, Tmin, Fmax, Fmin, Rmax, Rmin, Rmax-Rmin или имя параметра спецификации (для всех параметров — ["*"]).
   * Период («за 2024», «за январь 2025», «за 01.01.2024-30.06.2024», «за последние 30 дней») -> date_from/date_to в формате YYYY-MM-DD; date_to — включительно.
   * Тип резонаторов («тип РК450», «по РК450») -> rtype="РК450".
   * Если запрос не относится ни к одному интенту — ответь {{"intent": "unknown", "params": {{}}}}.
@@ -122,23 +123,50 @@ def _build_system_prompt() -> str:
     return _SYSTEM_PROMPT.format(intents="\n".join(lines))
 
 
-_FIELD_ALIAS = {"F": "Fr", "FR": "Fr", "R": "R"}
+_FIELD_ALIAS = {
+    "F": "Fr", "FR": "Fr", "R": "R",
+    "TMAX": "Tmax", "T_MAX": "Tmax", "EXTR_1": "Tmax",
+    "TMIN": "Tmin", "T_MIN": "Tmin", "EXTR_2": "Tmin",
+    "FL": "FL", "FS": "Fs", "CQ": "C1", "L": "L1",
+    "FMAX": "Fmax", "FMIN": "Fmin", "FMAXM": "Fmaxm",
+    "RMAX": "Rmax", "RMIN": "Rmin", "R25": "R25", "F25": "F25",
+    "RMAX-RMIN": "Rmax-Rmin", "RR1": "Rmax-Rmin",
+    "RMAX/RMIN": "Rmax/Rmin", "RC_RB": "Rc_Rb", "RC/RB": "Rc_Rb",
+    "FPTp/2": "Fptp/2", "FPTP/2": "Fptp/2", "F0-FL": "F0-FL",
+    "TURNOVER": "TurnOver", "TURNOVER_1": "TurnOver",
+    "ВСЕ": "*", "ALL": "*",
+}
+_COMPOUND_SLASH_RE = re.compile(
+    r"(Rmax\s*/\s*Rmin|Rc\s*/\s*Rb|Rb\s*/\s*Rc|Fptp\s*/\s*2|\([^)]+\)/R25(?:\*100%?)?)",
+    re.I,
+)
 
 
 def _split_fields(val) -> list[str]:
-    """«F/R», «Fr и R», ["Fr", "R"] -> ["Fr", "R"] (алиасы F->Fr)."""
+    """«F/R», «Tmax/Tmin», «Fr и R», ["Tmax", "Tmin"] -> нормализованный список."""
+    raw_items = list(val) if isinstance(val, (list, tuple)) else [val]
     items: list[str] = []
-    if isinstance(val, (list, tuple)):
-        for item in val:
-            items.extend(re.split(r"[/,;]|\s+и\s+", str(item)))
-    else:
-        items.extend(re.split(r"[/,;]|\s+и\s+", str(val)))
+    for raw in raw_items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        preserved: list[str] = []
+        def _stash(m: re.Match) -> str:
+            preserved.append(re.sub(r"\s+", "", m.group(0)))
+            return f"__CMP_{len(preserved) - 1}__"
+        masked = _COMPOUND_SLASH_RE.sub(_stash, s)
+        for part in re.split(r"[/,;]|\s+и\s+", masked):
+            part = part.strip()
+            for idx, val_cmp in enumerate(preserved):
+                part = part.replace(f"__CMP_{idx}__", val_cmp)
+            if part:
+                items.append(part)
     out: list[str] = []
     for it in items:
-        f = it.strip().upper()
-        if not f:
+        up = it.strip().upper()
+        if not up:
             continue
-        f = _FIELD_ALIAS.get(f, f)
+        f = _FIELD_ALIAS.get(up, it.strip())
         if f not in out:
             out.append(f)
     return out
