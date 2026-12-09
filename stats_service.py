@@ -44,6 +44,8 @@ _MAX_ROWS = 2000
 _MAX_OUTLIERS_SHOWN = 10
 _MAX_SECTIONS = 10
 _MIN_VALUES_FOR_DENSITY = 5
+# сколько кандидатов МСК проверяем построчно при неоднозначном совпадении
+_MAX_MSK_CANDIDATES = 10
 
 # Температурные экстремумы в psidata (extr_1/extr_2) имеют валидный диапазон
 # [-60, +150] °C — значения вне него считаются отсутствующими/мусорными.
@@ -182,34 +184,56 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
         return db.db_error(e)
     log.info("psidata: найдено строк: %d", len(rows))
     fuzzy: Optional[dict] = None
-    if not rows and msk and not numbers and not measure_id and not spc \
-            and not spc_names and not date_from and not date_to:
+    msk_resolved: Optional[str] = None
+    if not rows and msk:
         # точное равенство МСК не нашло — подстрочный и «нечувствительный к
         # разделителям» поиск («26-6538» должен ловить «26–6538», «26 - 6538»,
-        # «26.6538» и т.п. — написание тире в БД не нормализовано)
+        # «26.6538», «26-6538****» и т.п.). Фолбэк применяется и при заданном
+        # замере/номерах/спец/периоде: иначе повторная выборка после выбора
+        # замера промахивалась бы мимо точного совпадения.
         fuzzy = search_msk_fuzzy(msk)
         variants = fuzzy["variants"]
         log.info("psidata: МСК %r точным совпадением не найден; "
                  "LIKE-шаблоны %s -> варианты: %s", msk,
                  fuzzy["patterns"], variants[:10] or "нет")
-        if len(variants) > 1:
-            log.warning("psidata: подстрока «%s» соответствует нескольким МСК: %s",
-                        msk, ", ".join(variants[:10]))
-            return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
-                    "msk_variants": variants,
-                    "hint": "Укажите МСК точнее, например: "
-                            f"«статистика мск {variants[0]}»"}
-        if variants:
+        picked: Optional[str] = None
+        if len(variants) == 1:
+            picked = variants[0]
+        elif len(variants) > 1:
+            # несколько кандидатов: оставляем те, по которым есть строки
+            # с остальными условиями (замер/номера/спец/период)
+            matched: list[str] = []
+            for cand in variants[:_MAX_MSK_CANDIDATES]:
+                params["msk"] = cand
+                try:
+                    cand_rows = db.fetchall(sql, params)
+                except Exception as e:                  # noqa: BLE001
+                    log.warning("psidata: проверка варианта «%s»: %s", cand, e)
+                    return db.db_error(e)
+                if cand_rows:
+                    matched.append(cand)
+                if len(matched) > 1:
+                    break
+            if len(matched) > 1:
+                log.warning("psidata: подстрока «%s» соответствует нескольким "
+                            "МСК: %s", msk, ", ".join(matched[:10]))
+                return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
+                        "msk_variants": matched,
+                        "hint": "Укажите МСК точнее, например: "
+                                f"«статистика мск {matched[0]}»"}
+            picked = matched[0] if matched else None
+        if picked:
+            msk_resolved = picked
             log.info("psidata: для МСК %r выбран вариант «%s», повторная выборка",
-                     msk, variants[0])
-            params["msk"] = variants[0]
+                     msk, picked)
+            params["msk"] = picked
             try:
                 rows = db.fetchall(sql, params)
             except Exception as e:                      # noqa: BLE001
                 log.warning("psidata: ошибка повторной выборки: %s", e)
                 return db.db_error(e)
             log.info("psidata: повторная выборка по «%s» — строк: %d",
-                     variants[0], len(rows))
+                     picked, len(rows))
     if not rows:
         searched = (f" (МСК «{msk}»)" if msk else "")
         log.warning("psidata: статистика — нет записей для заданных условий%s; "
@@ -220,7 +244,7 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                        "за 2024, статистика JN4450-JN4455"}
         if msk:
             # если фаззи-поиск уже выполнялся, его варианты — и есть «похожие»;
-            # иначе (фолбэк не запускался: были номера/спец/период) ищем отдельно
+            # иначе (фолбэк не запускался: МСК не задан в запросе) ищем отдельно
             close = fuzzy["variants"] if fuzzy is not None \
                 else (search_msk_variants(msk) or [])
             if close:
@@ -230,7 +254,7 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                                + ". Пример: статистика мск "
                                + close[0])
         return err
-    return {"rows": rows}
+    return {"rows": rows, "msk_resolved": msk_resolved}
 
 
 def _choose_measures(rows: list[dict]) -> Optional[list[dict]]:
@@ -681,6 +705,13 @@ def compute_stats(msk: Optional[str] = None,
                     res["error"], res.get("hint"))
         return res
     rows: list[dict] = res["rows"]
+    msk_resolved: Optional[str] = res.get("msk_resolved")
+    if msk_resolved and msk_resolved != msk:
+        # вариант, реально записанный в psidata («26-6538****» и т.п.), —
+        # используем его дальше и показываем пользователю
+        log.info("Статистика: МСК %r разрешён как «%s» (значение в psidata)",
+                 msk, msk_resolved)
+        msk = msk_resolved
     period = bool(date_from or date_to)
     if measure_id is None and not spc and not rtype and not period:
         measures = _choose_measures(rows)
@@ -688,6 +719,7 @@ def compute_stats(msk: Optional[str] = None,
             log.info("Статистика: МСК %r имеет %d замеров — запрошен выбор",
                      msk, len(measures))
             return {"choose_measures": measures, "msk": msk,
+                    "msk_resolved": msk_resolved,
                     "hint": "Укажите номер замера — статистика считается по "
                             "одному замеру, чтобы не смешивать разные даты"}
 

@@ -265,13 +265,20 @@ class CommandHandler:
                 lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
                              f" | {mm['date'] or '—'} | записей {mm['count']}")
             self.client.send_long(room_id, "\n".join(lines))
+            pending_params = {k: v for k, v in params.items()
+                              if k not in ("measure_id", "spc")}
+            # сохраняем разрешённый вариант МСК (как он записан в psidata,
+            # например «26-6538****»): иначе повторная выборка после выбора
+            # замера снова промахнётся мимо точного совпадения
+            if res.get("msk_resolved"):
+                pending_params["msk"] = res["msk_resolved"]
             self._pending[room_id] = {
                 "kind": "stat_measure",
                 "options": [mm["measure_id"] for mm in measures],
-                "params": {k: v for k, v in params.items()
-                           if k not in ("measure_id", "spc")}}
-            log.info("Статистика МСК %s: %d замеров → ожидание выбора",
-                     res.get("msk"), len(measures))
+                "params": pending_params}
+            log.info("Статистика МСК %s (в psidata: %s): %d замеров → "
+                     "ожидание выбора", params.get("msk"),
+                     res.get("msk_resolved") or params.get("msk"), len(measures))
             return
         if res.get("error"):
             log.warning("Статистика: ошибка для room %s — %s (hint: %s, "
