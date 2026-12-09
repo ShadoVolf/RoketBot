@@ -29,7 +29,14 @@ GET /health -> {"ok": true} (проверка живости, без отпра�
   ALERT_CHANNEL=alerts            # канал трансляции
   ALERT_HTTP_HOST=0.0.0.0
   ALERT_HTTP_PORT=8085
-  ALERT_HTTP_TOKEN=секрет         # если задан, требуется заголовок X-Alert-Token
+  ALERT_HTTP_TOKEN=change-me-secret  # если задан, требуется заголовок
+                                     # X-Alert-Token; только ASCII
+                                     # (латиница/цифры), см. README
+
+Диагностика: GET /health и GET /alert работают без токена (проверка
+живости); авторизация — только на POST /alert. Если клиент (например,
+P Mail Server) пишет «сервер недоступен», а GET /alert в браузере
+отвечает {"ok": true} — смотрите таблицу типовых причин в README.
 """
 from __future__ import annotations
 
@@ -191,6 +198,17 @@ def create_server(host: Optional[str] = None,
         resolved_port = int(port or os.environ.get("ALERT_HTTP_PORT", "8085"))
     except ValueError:
         resolved_port = 8085
+    token = os.environ.get("ALERT_HTTP_TOKEN", "").strip()
+    if token and not token.isascii():
+        # Токен передаётся в HTTP-заголовке, а заголовки кодируются ASCII:
+        # клиенты (httpx/requests) с кириллическим токеном упадут с
+        # UnicodeEncodeError ещё до отправки запроса.
+        log.error(
+            "ALERT_HTTP_TOKEN содержит не-ASCII символы (%d шт.) — клиенты не "
+            "смогут передать его в заголовке X-Alert-Token; задайте токен "
+            "латиницей/цифрами и укажите тот же токен у клиентов",
+            sum(not c.isascii() for c in token),
+        )
     if not _alert_channel:
         log.warning("ALERT_CHANNEL не задан — сообщения будут отклоняться")
     log.info("HTTP-сервер оповещений: http://%s:%s -> канал #%s",
