@@ -104,6 +104,62 @@ def search_msk_variants(partial: str, limit: int = 20) -> list[str]:
             if str(r.get("MSK") or "").strip()]
 
 
+# Не-алфавитно-цифровые символы в МСК (тире en/em, минус, точка, слэш,
+# подчёркивание, пробелы) в БД пишут по-разному — при поиске считаем их
+# «разделителями» и подбираем шаблоны LIKE, не зависящие от их написания.
+_MSK_SEP_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё]+")
+
+
+def _msk_like_patterns(partial: str) -> list[str]:
+    """Прогрессивные LIKE-шаблоны для «неполного» МСК.
+
+    «26-6538» -> ['%26-6538%', '%26_6538%', '%26%6538%'] — сначала точная
+    подстрока, затем тире/разделители как любой ОДИН символ (ловит «26–6538»,
+    «26.6538», «26 6538»), затем любые символы между частями («26 - 6538»).
+    """
+    p = (partial or "").strip()
+    if not p:
+        return []
+    pats = [f"%{p}%"]
+    parts = [s for s in _MSK_SEP_RE.split(p) if s]
+    if len(parts) > 1:
+        pats.append("%" + "_".join(parts) + "%")
+        pats.append("%" + "%".join(parts) + "%")
+    out: list[str] = []
+    for x in pats:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def search_msk_fuzzy(partial: str, limit: int = 20) -> dict:
+    """Поиск МСК, устойчивый к написанию разделителей (тире/пробелы/точки).
+
+    Шаблоны пробуются по очереди (от точной подстроки к «свободной»), найденные
+    МСК объединяются без дубликатов. Возвращает {'variants': [...],
+    'patterns': [...]} — patterns для подробного лога, что пробовали.
+    """
+    pats = _msk_like_patterns(partial)
+    if not pats:
+        return {"variants": [], "patterns": []}
+    found: list[str] = []
+    for pat in pats:
+        try:
+            rows = db.fetchall(
+                f"SELECT DISTINCT `MSK` FROM `{SETTINGS.psidata_table}` "
+                "WHERE `MSK` IS NOT NULL AND `MSK` LIKE :pat "
+                "ORDER BY `MSK` LIMIT :limit",
+                {"pat": pat, "limit": limit})
+        except Exception as e:
+            log.warning("Поиск МСК %r (шаблон %r): %s", partial, pat, e)
+            return {"variants": [], "patterns": pats}
+        for r in rows or []:
+            msk = str(r.get("MSK") or "").strip()
+            if msk and msk not in found:
+                found.append(msk)
+    return {"variants": found, "patterns": pats}
+
+
 def measurements_for_msk(msk: str, limit: int = 30) -> list[dict]:
     """
     Замеры (Measure_ID) для точного МСК — как загрузка после выбора МСК
@@ -346,8 +402,14 @@ _PARAM_ALIASES = {
     "Fptp_2": "Fptp/2",
     "C1-2C0": "C1_2C0", "C12C0": "C1_2C0", "C0-C1": "C0_C1", "C0C1": "C0_C1",
     "Rmax_Rmin": "Rmax/Rmin", "RmaxRmin": "Rmax/Rmin",
-    "Tmax": "extr_1", "Tmin": "extr_2", "TurnOver": "TurnOver_1",
+    "Tmax": "extr_1", "T_max": "extr_1", "Tmin": "extr_2", "T_min": "extr_2",
+    "extr_1": "Tmax", "extr_2": "Tmin",
+    "TurnOver": "TurnOver_1", "TurnOver_1": "TurnOver",
+    "Cq": "C1", "C1": "Cq",
+    "L": "L1", "L1": "L",
+    "F": "Fr",
 }
+_PARAM_ALIASES_CI = {k.casefold(): v for k, v in _PARAM_ALIASES.items()}
 
 # Если основная колонка psidata NULL — берём значение из резервной
 _PARAM_FALLBACKS = {
@@ -377,7 +439,9 @@ def _find_col(columns: list[str], name) -> Optional[str]:
 def resolve_param_column(columns: list[str], field_map: dict,
                          param: str, spc_item: Optional[dict] = None) -> Optional[str]:
     """Колонка psidata для параметра спецификации (аналог resolve_param_column)."""
+    field_map_ci = {str(p).casefold(): f for p, f in field_map.items() if p and f}
     reverse = {f: p for p, f in field_map.items() if p and f}
+    reverse_ci = {str(f).casefold(): p for p, f in field_map.items() if p and f}
     candidates: list[str] = []
 
     def _add(x):
@@ -385,15 +449,15 @@ def resolve_param_column(columns: list[str], field_map: dict,
             candidates.append(x)
 
     _add(param)
-    alias = _PARAM_ALIASES.get(param)
-    if alias:
-        _add(alias)
-        _add(field_map.get(alias))
-        _add(reverse.get(alias))
-    field = field_map.get(param)
+    field = field_map.get(param) or field_map_ci.get(str(param).casefold())
     if field:
         _add(field)
-        _add(reverse.get(field))
+        _add(reverse.get(field) or reverse_ci.get(str(field).casefold()))
+    alias = _PARAM_ALIASES.get(param) or _PARAM_ALIASES_CI.get(str(param).casefold())
+    if alias:
+        _add(alias)
+        _add(field_map.get(alias) or field_map_ci.get(str(alias).casefold()))
+        _add(reverse.get(alias) or reverse_ci.get(str(alias).casefold()))
     if spc_item:
         for key in ("Max", "Min", "Use"):
             v = spc_item.get(key)
@@ -726,8 +790,13 @@ def collect_measurements(msk: Optional[str] = None,
             + " AND ".join(cond) + " ORDER BY `N`",
             params)
         if msk and not rows and not numbers:
-            # точный МСК не нашёлся — подстрочный поиск, как в Archive_View
-            variants = search_msk_variants(msk)
+            # точный МСК не нашёлся — подстрочный и «нечувствительный к
+            # разделителям» поиск, как в Archive_View (26–6538, 26 - 6538 и т.п.)
+            fuzzy = search_msk_fuzzy(msk)
+            variants = fuzzy["variants"]
+            log.info("psidata: МСК %r точным совпадением не найден; "
+                     "LIKE-шаблоны %s -> варианты: %s", msk,
+                     fuzzy["patterns"], variants[:10] or "нет")
             if len(variants) > 1:
                 return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
                         "msk_variants": variants,
@@ -806,37 +875,35 @@ def collect_measurements(msk: Optional[str] = None,
 def format_protocol_info(info: dict) -> str:
     if info.get("error"):
         return f"[ERR] {info['error']}"
-    return (
-        f"*Протокол ID {info['id']}* ({info.get('psi_type') or 'ОТК'})\n"
-        f"№: {info.get('protokol_n') or '—'}"
-        f" | МСК {info.get('msk') or '—'}"
-        f" | Спец {info.get('spc') or '—'}\n"
-        f"Дата: {info.get('date') or '—'}"
-        f" | ID замера: {info.get('measure_id') or '—'}"
-        f" | Записей: {info.get('rows', 0)}"
-        + (f"\nНомера: {', '.join(info['numbers'][:15])}"
-           + ("…" if len(info["numbers"]) > 15 else "") if info.get("numbers") else "")
-    )
+    lines = [
+        f"📄 *Протокол ID {info['id']}* ({info.get('psi_type') or 'ОТК'})",
+        f"  • №: `{info.get('protokol_n') or '—'}` · МСК: *{info.get('msk') or '—'}*",
+        f"  • Спец: `{info.get('spc') or '—'}`",
+        f"  • Дата: `{info.get('date') or '—'}` · Замер: `{info.get('measure_id') or '—'}` · Записей: *{info.get('rows', 0)}*",
+    ]
+    if info.get("numbers"):
+        nums = ", ".join(info["numbers"][:15]) + ("…" if len(info["numbers"]) > 15 else "")
+        lines.append(f"  • Номера: `{nums}`")
+    return "\n".join(lines)
 
 
 def format_measure_summary(s: dict) -> str:
     if s.get("error"):
         return f"[ERR] {s['error']}"
-    head = (f"*Замер МСК {s['msk']}*"
-            + (f" (ID {s['measure_id']})" if s.get("measure_id") else ""))
+    head = (f"📏 *Замер МСК {s['msk']}*"
+            + (f" · ID `{s['measure_id']}`" if s.get("measure_id") else ""))
     lines = [
         head,
-        f"Спецификация: {s.get('spc') or '—'} | Дата: {s.get('date') or '—'}",
-        f"Записей: {s.get('count', 0)} | Годных: {s.get('good', 0)}"
-        f" | Брак: {s.get('bad', 0)}",
+        f"  • Спец: `{s.get('spc') or '—'}` · Дата: `{s.get('date') or '—'}`",
+        f"  • Записей: *{s.get('count', 0)}* (✅ годных *{s.get('good', 0)}* · ❌ брак *{s.get('bad', 0)}*)",
     ]
     if s.get("protocol_n"):
-        lines.append(f"Сохранённый протокол: №{s['protocol_n']}")
+        lines.append(f"  • Протокол: №`{s['protocol_n']}`")
     nums = s.get("numbers") or []
     if nums:
-        lines.append("Номера: " + ", ".join(nums[:20])
-                     + ("…" if len(nums) > 20 else ""))
-    lines.append(f"PDF: «протокол pdf мск {s['msk']}»")
+        lines.append("  • Номера: `" + ", ".join(nums[:20])
+                     + ("…" if len(nums) > 20 else "") + "`")
+    lines.append(f"PDF: `протокол pdf мск {s['msk']}`")
     return "\n".join(lines)
 
 
@@ -844,16 +911,15 @@ def format_search_result(res: dict) -> str:
     if res.get("error"):
         return f"[ERR] {res['error']}"
     protocols = res.get("protocols") or []
-    head = f"Найдено протоколов: {res.get('count', 0)}"
+    head = f"📄 *Найдено протоколов: {res.get('count', 0)}*"
     if not protocols:
         return head + "\nПопробуйте другие МСК/дату/тип."
     lines = [head, ""]
     for p in protocols[:50]:
         lines.append(
-            f"  ID {p['id']} | {p['date'] or '—'} | {p['count_items']} шт"
-            f" | МСК {p['msk'] or '—'} | {p['type'] or 'ОТК'}"
-            f" | Спец {p['spc'] or '—'}")
+            f"  • *ID {p['id']}* ({p['type'] or 'ОТК'}) · `{p['date'] or '—'}` · `{p['count_items']} шт`"
+            f" · МСК *{p['msk'] or '—'}* · `{p['spc'] or '—'}`")
     if len(protocols) > 50:
         lines.append(f"  … показаны первые 50 из {len(protocols)}")
-    lines.append("\nPDF по протоколу: «протокол pdf ID <id>»")
+    lines.append("\nPDF: `протокол pdf ID <id>`")
     return "\n".join(lines)

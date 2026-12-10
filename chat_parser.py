@@ -45,8 +45,62 @@ _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
 _TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
 _STAT_KW_RE = re.compile(
     r"\b(?:статистик\w*|стат|stats?|statistics)\b", re.I)
-_STAT_FIELD_RE = re.compile(r"\b(fr|fs|fl|c0|c1|l1|q|f|r)\b", re.I)
-_STAT_FIELD_ALIAS = {"F": "Fr", "FR": "Fr", "R": "R"}
+_STAT_ALL_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-я0-9_])(?:все(?:х|м)?(?:\s+параметр\w*)?|всё|all)(?![A-Za-zА-Яа-я0-9_])",
+    re.I,
+)
+_STAT_COMPOUND_SPECS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"ABS\s*\(\s*Fmax\s*,\s*Fmin\s*\)|ABS_Fmax_Fmin", re.I), "ABS(Fmax, Fmin)"),
+    (re.compile(r"\(\s*Rmax\s*-\s*R25\s*\)\s*/\s*R25(?:\s*\*\s*100%?)?", re.I), "(Rmax-R25)/R25*100"),
+    (re.compile(r"\(\s*Rmin\s*-\s*R25\s*\)\s*/\s*R25(?:\s*\*\s*100%?)?", re.I), "(Rmin-R25)/R25*100"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:Rmax\s*[-_]\s*Rmin|RmaxRmin|RR1)(?![A-Za-z0-9_])", re.I), "Rmax-Rmin"),
+    (re.compile(r"(?<![A-Za-z0-9_])Rmax\s*/\s*Rmin(?![A-Za-z0-9_])", re.I), "Rmax/Rmin"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:(?:Rc|Rb)\s*[/ _\-]?\s*Rbmax|Rc\s*[/ _\-]\s*Rb|Rb\s*[/ _\-]\s*Rc|RcRb|RbRc)(?![A-Za-z0-9_])", re.I), "Rc_Rb"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:F0\s*[-_]?\s*F[L1l])(?![A-Za-z0-9_])", re.I), "F0-FL"),
+    (re.compile(r"(?<![A-Za-z0-9_])Fptp\s*[/ _]\s*2(?![A-Za-z0-9_])", re.I), "Fptp/2"),
+    (re.compile(r"(?<![A-Za-z0-9_])C1\s*[-_]?\s*2C0(?![A-Za-z0-9_])", re.I), "C1-2C0"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:C0\s*[-_]\s*C1|C0C1)(?![A-Za-z0-9_])", re.I), "C0-C1"),
+]
+_STAT_TOKEN_MAP: list[tuple[str, str]] = [
+    (r"(?:[TТ]_?max|Т_?макс|extr_?1)", "Tmax"),
+    (r"(?:[TТ]_?min|Т_?мин|extr_?2)", "Tmin"),
+    (r"TurnOver(?:_1)?", "TurnOver"),
+    (r"Fmaxm", "Fmaxm"),
+    (r"Fmax", "Fmax"),
+    (r"Fmin", "Fmin"),
+    (r"Rmax", "Rmax"),
+    (r"Rmin", "Rmin"),
+    (r"Fptp", "Fptp"),
+    (r"R25", "R25"),
+    (r"F25", "F25"),
+    (r"DLD", "DLD"),
+    (r"Fr", "Fr"),
+    (r"Fs", "Fs"),
+    (r"FL", "FL"),
+    (r"[CС]0", "C0"),
+    (r"[CС]1", "C1"),
+    (r"Cq", "Cq"),
+    (r"L1", "L1"),
+    (r"L", "L"),
+    (r"Q", "Q"),
+    (r"F", "Fr"),
+    (r"R", "R"),
+]
+_STAT_KNOWN_RE = re.compile(
+    r"(?<![A-Za-zА-Яа-я0-9_])("
+    + "|".join(f"(?P<p{i}>{pat})" for i, (pat, _) in enumerate(_STAT_TOKEN_MAP))
+    + r"|(?P<rsp>(?:Rsp|SPFR)(?:_[A-Za-z0-9]+)?)"
+    + r")(?![A-Za-zА-Яа-я0-9_])",
+    re.I,
+)
+_STAT_FIELD_STOP = frozenset((
+    "pdf", "stat", "stats", "statistics", "msk", "type", "psi", "otk",
+    "psidata", "id", "no", "step", "all", "help", "list", "info",
+))
+_PARAM_TYPE_SKIP = frozenset((
+    "r25", "f25", "c0", "c1", "l1", "f0", "rr1", "extr1", "extr2",
+    "extr_1", "extr_2", "turnover1", "turnover_1", "c0c1", "c12c0",
+))
 _STAT_TYPE_RE = re.compile(
     r"\b(?:тип\w*|type)\s*[:№]?\s*([A-Za-zА-Яа-я][\w\-.]{1,20})", re.I)
 _STAT_PERIOD_RE = re.compile(r"\bза\s+(.+)$", re.I)
@@ -80,6 +134,56 @@ _NUMBERS_KW_RE = re.compile(
     r"номер\w*\s*[:\-]?\s*([^\n.;]+)", re.I)
 _NUM_TOKEN_RE = re.compile(
     r"\b([A-Za-z]{0,4}\d{3,8}(?:\s*[-–—]\s*[A-Za-z]{0,4}\d{3,8})?)\b")
+
+
+
+def _extract_stat_fields(text: str) -> list[str]:
+    """Извлечь параметры статистики из остатка строки (включая Tmax/Tmin, составные и «все»)."""
+    s = SPEC_CODE_RE.sub(" ", text or "")
+    s = _MSK_RE.sub(" ", s)
+    s = _PROTOCOL_ID_RE.sub(" ", s)
+    s = _ANY_ID_RE.sub(" ", s)
+    s = _NUM_TOKEN_RE.sub(" ", s)
+    s = _STAT_KW_RE.sub(" ", s)
+    s = _PDF_KW_RE.sub(" ", s)
+    s = re.sub(
+        r"\b(?:пси|psi|отк|otk|psidata|замер\w*|таблиц\w*|по|параметр\w*|для|из|от|в|на|и|или)\b",
+        " ", s, flags=re.I,
+    )
+    if _STAT_ALL_RE.search(s):
+        return ["*"]
+
+    found: list[tuple[int, str]] = []
+    # Сначала составные выражения со знаками (-, /, скобки)
+    for pat, canonical in _STAT_COMPOUND_SPECS:
+        for m in pat.finditer(s):
+            found.append((m.start(), canonical))
+        s = pat.sub(lambda m: " " * (m.end() - m.start()), s)
+
+    # Известные параметры (Tmax, Tmin, Fr, Fs, FL, R, C0, C1, Cq, L1, L, Q, Fmax...)
+    for m in _STAT_KNOWN_RE.finditer(s):
+        if m.group("rsp"):
+            found.append((m.start(), m.group("rsp")))
+            continue
+        for i, (_, canonical) in enumerate(_STAT_TOKEN_MAP):
+            if m.group(f"p{i}") is not None:
+                found.append((m.start(), canonical))
+                break
+    s = _STAT_KNOWN_RE.sub(lambda m: " " * (m.end() - m.start()), s)
+
+    # Прочие ASCII-идентификаторы параметров (>= 2 символов), если остались
+    for m in re.finditer(r"(?<![A-Za-zА-Яа-я0-9_])([A-Za-z][A-Za-z0-9_]{1,15})(?![A-Za-zА-Яа-я0-9_])", s):
+        tok = m.group(1)
+        if tok.lower() in _STAT_FIELD_STOP:
+            continue
+        found.append((m.start(), tok))
+
+    found.sort(key=lambda x: x[0])
+    out: list[str] = []
+    for _, name in found:
+        if name not in out:
+            out.append(name)
+    return out
 
 
 def parse_numbers_input(body: str) -> list[str]:
@@ -264,6 +368,8 @@ def _extract_stat_type(text: str) -> tuple[Optional[str], str]:
         if any(a <= tm.start() and tm.end() <= b for a, b in code_spans):
             continue
         tok = tm.group(0)
+        if tok.lower() in _PARAM_TYPE_SKIP:
+            continue
         if sum(ch.isdigit() for ch in tok) > 3:
             continue                        # JN4450 и т.п. — номера, не тип
         return tok, (text.replace(tok, " ", 1))
@@ -329,12 +435,7 @@ def parse(text: str) -> Optional[dict]:
         if msk is None and rtype is None:
             # «статистика по спецификации РК507-…» — агрегат по всем МСК
             numbers = [n for n in (numbers or []) if not n.isdigit()] or None
-        fields = []
-        for fm in _STAT_FIELD_RE.finditer(t2):
-            f = fm.group(1).upper()
-            f = _STAT_FIELD_ALIAS.get(f, f)
-            if f not in fields:
-                fields.append(f)
+        fields = _extract_stat_fields(t2)
         return {"intent": "stat", "params": {
             "msk": msk,
             "spc": code_val if msk is None and rtype is None
