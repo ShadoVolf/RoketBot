@@ -4,10 +4,12 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from collections import deque
 from typing import Optional
 
 import ai_parser
+import error_log_service
 import graph_service
 import interval_service
 import pdf_render
@@ -38,6 +40,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf ID 42` — PDF сохранённого протокола
   • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
   • `статистика мск 456 [Tmax/Tmin | FL | C0 | Rmax-Rmin | все]` — статистика измерений ПСИ (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам); без параметра — F/R; + график плотности распределения
+  • `статистика мск 26-6537, 26-6597, 26-6601 [по Tmin]` — то же по нескольким МСК через запятую (и/или «и»); по каждому МСК — своя секция; если у какого-то МСК несколько замеров — бот спросит замер для каждого
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
@@ -63,6 +66,9 @@ class CommandHandler:
         self._seen_order: deque[str] = deque()
         self._seen_ids: set[str] = set()
         self._pending: dict[str, dict] = {}
+        # телеметрия последнего сообщения (для «Метрик» веб-консоли)
+        self._last_engagement: Optional[dict] = None
+        self._used_llm = False
 
     def _mark_seen(self, msg_id: str) -> bool:
         """True — сообщение ранее не обрабатывалось (и теперь помечено)."""
@@ -78,13 +84,25 @@ class CommandHandler:
 
     # ---------------------------------------------------------------- api
     def handle(self, inc: Incoming) -> None:
-        """Обработать одно входящее сообщение."""
+        """Обработать одно входящее сообщение (с телеметрией для «Метрик»)."""
         if not self._mark_seen(inc.msg_id):
             log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
             return
         text = self._strip_mention(inc.text)
         log.info("Разбор запроса от @%s в %s: %r",
                  inc.username, inc.room_name or inc.room_type, text)
+        started = time.monotonic()
+        try:
+            self._handle_inner(inc, text)
+        finally:
+            # телеметрия «Метрик» веб-консоли: каждая команда бота пишется в
+            # bot_engagement_events (intent, отклик, LLM-доля) — раньше
+            # писались только тесты парсера из веб-консоли, поэтому реальные
+            # пользователи и активность в разделе всегда были нулевые
+            self._log_engagement_safely(
+                inc, text, started)
+
+    def _handle_inner(self, inc: Incoming, text: str) -> None:
         try:
             if self._consume_pending(inc.room_id, text):
                 return
@@ -98,19 +116,42 @@ class CommandHandler:
         except Exception:                            # noqa: BLE001
             log.exception("Ошибка разбора сообщения (id=%s)", inc.msg_id)
             parsed = None
+        used_llm = False
         if parsed is None:
             parsed = self._ai_parse(text)
+            used_llm = parsed is not None
         if parsed is None:
             log.info("Разбор: не распознано → сообщение об ошибке")
             self.client.send_message(inc.room_id, ERROR_TEXT)
+            self._last_engagement = {"intent": "unrecognized", "success": False}
             return
         intent, params = parsed["intent"], parsed["params"]
         log.info("Разбор: intent=%s params=%s", intent, params)
         try:
             getattr(self, f"_do_{intent}")(inc.room_id, params)
+            self._last_engagement = {"intent": intent, "success": True}
         except Exception as e:                       # noqa: BLE001
             log.exception("Ошибка обработки %s", intent)
             self.client.send_message(inc.room_id, f"[ERR] {type(e).__name__}: {e}")
+            self._last_engagement = {"intent": intent, "success": False}
+
+    def _log_engagement_safely(self, inc: Incoming, text: str,
+                               started: float) -> None:
+        """Записать событие активности (никогда не бросает)."""
+        try:
+            info = getattr(self, "_last_engagement", None) or {}
+            intent = str(info.get("intent") or "unknown")
+            success = bool(info.get("success", False))
+            used_llm = bool(getattr(self, "_used_llm", False))
+            self._last_engagement = None
+            self._used_llm = False
+            error_log_service.log_engagement(
+                inc.username or "unknown", intent,
+                room_id=inc.room_id, command_text=(text or "")[:1000],
+                response_ms=max(1, int((time.monotonic() - started) * 1000)),
+                success=success, used_llm=used_llm)
+        except Exception:                            # noqa: BLE001
+            log.debug("Телеметрия engagement не записана", exc_info=True)
 
     def _ai_parse(self, text: str) -> Optional[dict]:
         """Фолбэк-разбор через LLM (аналог nl_query в Assistant)."""
@@ -124,6 +165,7 @@ class CommandHandler:
         if parsed:
             log.info("Разбор (AI): intent=%s params=%s",
                      parsed["intent"], parsed["params"])
+            self._used_llm = True
         return parsed
 
     @staticmethod
@@ -143,24 +185,52 @@ class CommandHandler:
             del self._pending[room_id]
             log.info("Выбор отменён (комната %s)", room_id)
             self.client.send_message(room_id, "Выбор отменён.")
+            self._last_engagement = {"intent": "select.cancel",
+                                      "success": True}
             return True
         m = re.fullmatch(r"\d{1,3}", low)
         if not m:
+            # не цифра — новая команда в момент активного выбора:
+            # обрабатываем её как обычно (выбор продолжает ждать)
             return False
         options = pend["options"]
         idx = int(m.group(0)) - 1
         if not 0 <= idx < len(options):
             self.client.send_message(
                 room_id, f"Укажите номер 1–{len(options)} или «отмена».")
+            self._last_engagement = {"intent": "select.retry",
+                                      "success": False}
             return True
         del self._pending[room_id]
         log.info("Выбор %d из %d (комната %s)", idx + 1, len(options), room_id)
+        self._last_engagement = {"intent": f"select.{pend['kind']}",
+                                  "success": True}
         if pend["kind"] == "msk":
             self._msk_flow(room_id, options[idx], pend.get("params") or {})
         elif pend["kind"] == "stat_measure":
             stat_params = dict(pend.get("params") or {})
             stat_params["measure_id"] = options[idx]
             self._do_stat(room_id, stat_params)
+        elif pend["kind"] == "stat_measure_msk":
+            # выбрали замер для одного МСК из перечня — фиксируем и спрашиваем
+            # следующий МСК, либо считаем статистику по всем выбранным
+            stat_params = dict(pend.get("params") or {})
+            chosen: dict = dict(stat_params.get("measure_ids") or {})
+            chosen[pend.get("msk")] = options[idx]
+            stat_params["measure_ids"] = chosen
+            by_msk = {k: v for k, v in (pend.get("by_msk") or {}).items()
+                      if k != pend.get("msk")}
+            if by_msk:
+                next_msks = [m for m in (stat_params.get("msks") or [])
+                             if m in by_msk]
+                next_msk = next_msks[0] if next_msks else next(iter(by_msk))
+                stat_params.pop("measure_id", None)
+                self._ask_measure_for_msk(
+                    room_id, next_msk, by_msk, stat_params,
+                    {"msks_resolved": None})
+            else:
+                stat_params.pop("measure_id", None)
+                self._do_stat(room_id, stat_params)
         else:
             self._measure_flow(room_id, pend["msk"], options[idx],
                                pend.get("params") or {})
@@ -241,22 +311,37 @@ class CommandHandler:
     _STAT_MAX_PLOTS = 4
 
     def _do_stat(self, room_id: str, params: dict) -> None:
-        log.info("Команда «статистика» (room %s): МСК=%r, номера=%s, замер=%r, "
-                 "спец=%r, тип=%r, параметры=%s, период=%s..%s, pdf=%s",
-                 room_id, params.get("msk"), params.get("numbers"),
-                 params.get("measure_id"), params.get("spc"), params.get("rtype"),
-                 params.get("fields"), params.get("date_from"),
-                 params.get("date_to"), bool(params.get("pdf")))
+        log.info("Команда «статистика» (room %s): МСК=%r, МСК-список=%r, "
+                 "номера=%s, замер=%r, замеры=%r, спец=%r, тип=%r, "
+                 "параметры=%s, период=%s..%s, pdf=%s",
+                 room_id, params.get("msk"), params.get("msks"),
+                 params.get("numbers"), params.get("measure_id"),
+                 params.get("measure_ids"), params.get("spc"),
+                 params.get("rtype"), params.get("fields"),
+                 params.get("date_from"), params.get("date_to"),
+                 bool(params.get("pdf")))
         res = stats_service.compute_stats(
             msk=params.get("msk"),
+            msks=params.get("msks"),
             numbers=params.get("numbers"),
             measure_id=params.get("measure_id"),
+            measure_ids=params.get("measure_ids"),
             field=params.get("field"),
             fields=params.get("fields"),
             spc=params.get("spc"),
             rtype=params.get("rtype"),
             date_from=params.get("date_from"),
             date_to=params.get("date_to"))
+        if res.get("choose_measures_msk"):
+            # несколько замеров у нескольких МСК — по каждому МСК отдельный
+            # выбор: предлагаем выбрать для первого неоднозначного МСК,
+            # остальные запоминаем в контексте
+            by_msk = res["choose_measures_msk"]
+            pending_msks = [m for m in (params.get("msks") or [])
+                            if m in by_msk]
+            first_msk = pending_msks[0] if pending_msks else next(iter(by_msk))
+            self._ask_measure_for_msk(room_id, first_msk, by_msk, params, res)
+            return
         if res.get("choose_measures"):
             measures = res["choose_measures"]
             lines = [f"МСК {res.get('msk') or '—'}: замеров "
@@ -272,6 +357,12 @@ class CommandHandler:
             # замера снова промахнётся мимо точного совпадения
             if res.get("msk_resolved"):
                 pending_params["msk"] = res["msk_resolved"]
+            if res.get("msks_resolved"):
+                resolved = res["msks_resolved"]
+                if pending_params.get("msks"):
+                    pending_params["msks"] = [
+                        resolved.get(m, m)
+                        for m in pending_params["msks"]]
             self._pending[room_id] = {
                 "kind": "stat_measure",
                 "options": [mm["measure_id"] for mm in measures],
@@ -291,8 +382,10 @@ class CommandHandler:
                  "сообщение %d симв.", room_id, len(res.get("sections") or []),
                  res.get("records") or 0, len(msg))
         if params.get("pdf"):
-            key = (params.get("rtype") or params.get("msk")
-                   or params.get("spc") or "stat")
+            key = (params.get("rtype") or params.get("spc")
+                   or (", ".join(params.get("msks") or [])
+                       if params.get("msks") else params.get("msk"))
+                   or "stat")
             try:
                 path = pdf_render.stats_pdf(
                     res, pdf_render.make_filename("stats", key))
@@ -343,6 +436,44 @@ class CommandHandler:
                              + (f" — {sec['spc']}" if sec.get("spc") else "")
                              + f", N={s['n']}"))
                 sent += 1
+
+    def _ask_measure_for_msk(self, room_id: str, msk: str,
+                             by_msk: dict, params: dict, res: dict) -> None:
+        """Спросить замер для одного МСК из перечня (много-МСК запрос).
+
+        Выбранные ранее замеры копятся в params['measure_ids']; после выбора
+        последнего МСК запускаем расчёт статистики по всем выбранным.
+        """
+        measures = by_msk[msk]
+        remaining = [m for m in by_msk if m != msk]
+        head = (f"МСК *{msk}*: замеров {len(measures)}. Укажите номер замера")
+        if remaining:
+            head += (f" (осталось МСК после этого: "
+                     f"{len(remaining)})")
+        lines = [head + ":"]
+        for i, mm in enumerate(measures, 1):
+            lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
+                         f" | {mm['date'] or '—'} | записей {mm['count']}")
+        self.client.send_long(room_id, "\n".join(lines))
+        pending_params = {k: v for k, v in params.items()
+                          if k not in ("measure_id", "spc")}
+        # МСК уже разрешены в values psidata — фиксируем, чтобы повторные
+        # выборки не промахивались
+        if res.get("msks_resolved"):
+            resolved = res["msks_resolved"]
+            pending_msks = [resolved.get(m, m)
+                           for m in (pending_params.get("msks") or [])]
+            pending_params["msks"] = pending_msks
+            pending_params["msk"] = pending_msks[0] if pending_msks else None
+        pending_params.setdefault("measure_ids", {})
+        self._pending[room_id] = {
+            "kind": "stat_measure_msk",
+            "msk": msk,
+            "options": [mm["measure_id"] for mm in measures],
+            "by_msk": by_msk,
+            "params": pending_params}
+        log.info("Статистика: МСК %s из перечня (%d всего, замеров %d) → "
+                 "ожидание выбора", msk, len(by_msk), len(measures))
 
     def _do_spec_list(self, room_id: str, params: dict) -> None:
         res = spec_service.list_specs(params.get("search") or "")

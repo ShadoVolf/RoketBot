@@ -72,9 +72,12 @@ INTENTS: dict[str, dict] = {
     },
     "stat": {
         "desc": ("расчёт статистики измерений ПСИ (N, мин/макс, среднее, "
-                 "медиана, СтОткл, выбросы IQR, брак по нормам) по МСК, "
-                 "номерам, спецификации или типу резонаторов, за период"),
-        "params": {"msk": "str", "numbers": "list[str]",
+                 "медиана, СтОткл, выбросы IQR, брак по нормам) по МСК "
+                 "(можно нескольким через запятую), номерам, спецификации "
+                 "или типу резонаторов, за период"),
+        "params": {"msk": "str", "msks": "list[str] (несколько МСК, если в "
+                             "запросе перечислено больше одного)",
+                   "numbers": "list[str]",
                    "measure_id": "int",
                    "spc": "str (спецификация — агрегат по всем её МСК)",
                    "rtype": "str (тип резонаторов, например РК450)",
@@ -91,6 +94,7 @@ INTENTS: dict[str, dict] = {
 
 _INTENT_KEYS = frozenset(INTENTS)
 _PARAM_LIST_KEYS = frozenset({"numbers", "fields"})
+_PARAM_STR_LIST_KEYS = frozenset({"msks"})
 
 _SYSTEM_PROMPT = """Ты — парсер команд ассистента по измерениям кварцевых резонаторов.
 Преобразуй запрос пользователя в одну команду строго в формате JSON:
@@ -110,6 +114,7 @@ _SYSTEM_PROMPT = """Ты — парсер команд ассистента по
   «нормы на РК507-98,415М-220» -> {{"intent": "spec_show", "params": {{"spc": "РК507-98,415М-220"}}}}
   «протокол по мск 456 для JN4450-JN4451» -> {{"intent": "protocol_search", "params": {{"msk": "456", "numbers": ["JN4450", "JN4451"]}}}}
   «какая статистика по FL на мск 456» -> {{"intent": "stat", "params": {{"msk": "456", "fields": ["FL"]}}}}
+  «статистика по мск 26-6537, 26-6597 по Tmin» -> {{"intent": "stat", "params": {{"msk": "26-6537", "msks": ["26-6537", "26-6597"], "fields": ["Tmin"]}}}}
   «статистика по типу РК450 за 2024 год в pdf» -> {{"intent": "stat", "params": {{"rtype": "РК450", "date_from": "2024-01-01", "date_to": "2024-12-31", "pdf": true}}}}
   «привет» -> {{"intent": "unknown", "params": {{}}}}"""
 
@@ -228,6 +233,19 @@ def _coerce_params(intent: str, params) -> dict:
                 continue
             if val:
                 out[key] = val
+        elif key in _PARAM_STR_LIST_KEYS:
+            # несколько МСК: строки или список строк «как есть»
+            if isinstance(val, str):
+                val = [v.strip() for v in re.split(r"[,;]", val) if v.strip()]
+            elif isinstance(val, (list, tuple)):
+                val = [str(v).strip() for v in val if str(v).strip()]
+            else:
+                continue
+            if len(val) == 1 and "msk" not in out:
+                out["msk"] = val[0]          # один МСК — как msk
+            elif val:
+                out[key] = val
+                out.setdefault("msk", val[0])
         elif key in ("protokol_id", "measure_id"):
             try:
                 out[key] = int(float(str(val).replace(",", ".")))

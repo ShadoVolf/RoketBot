@@ -206,11 +206,57 @@ def parse_numbers_input(body: str) -> list[str]:
     return out
 
 
+# МСК: «мск 26-6537» / «по мск 26-6537, 26-6597 и 26-6601» (одно или
+# несколько через запятую/точку с запятой/«и»; разделители в каждом МСК свои:
+# тире, точки, пробелы — вплоть до хвостовых «*» в psidata)
+_MSK_LIST_SPLIT_RE = re.compile(r"\b(?:мск|msk)\b", re.I)
+_MSK_TOKEN_RE = re.compile(
+    r"[A-Za-zА-Яа-яЁё0-9][\w\-.]*[A-Za-zА-Яа-яЁё0-9*]|"
+    r"[A-Za-zА-Яа-яЁё0-9]\*{0,4}",
+    re.I,
+)
+_MSK_STOPWORDS = frozenset((
+    "и", "по", "в", "на", "все", "всё", "с", "со", "для", "msk", "мск",
+))
+_MSK_KW_STOP = re.compile(r"\b(?:статистик\w*|протокол\w*|pdf|пдф|номер\w*|"
+                           r"замер\w*|за|тип\w*|id)\b", re.I)
+
+
+def _clean_msk_token(tok: str) -> str:
+    return tok.strip(" \t.,;:()[]{}'\"№#")
+
+
+def extract_msk_list(text: str) -> list[str]:
+    """Список МСК из запроса: «мск 26-6537, 26-6597» -> ['26-6537', '26-6597'].
+
+    Понимает перечисления через запятую, точку с запятой, «и», пробел.
+    Перечень обрывается на служебном слове (статистика/номера/за/...) или
+    известном параметре (Tmin, FL, Fr, ...); в самих МСК должна быть цифра.
+    Порядок сохраняется, дубликаты убираются.
+    """
+    out: list[str] = []
+    for m in _MSK_LIST_SPLIT_RE.finditer(text or ""):
+        rest = text[m.end():]
+        for chunk in re.split(r"[,;]|,?\s+и\s+|[ \t]+", rest):
+            chunk = _clean_msk_token(chunk)
+            if not chunk:
+                continue
+            if chunk.lower() in _MSK_STOPWORDS:
+                continue
+            if _MSK_KW_STOP.fullmatch(chunk) or _STAT_KNOWN_RE.fullmatch(chunk):
+                break               # служебное слово / параметр — конец перечня
+            mm = _MSK_TOKEN_RE.match(chunk)
+            if not mm or not any(ch.isdigit() for ch in mm.group(0)):
+                break               # не похож на МСК — конец перечня
+            tok = _clean_msk_token(mm.group(0))
+            if tok and tok not in out:
+                out.append(tok)
+    return out
+
+
 def _extract_msk(text: str) -> Optional[str]:
-    m = _MSK_RE.search(text)
-    if not m:
-        return None
-    return m.group(1).strip() or None
+    msks = extract_msk_list(text)
+    return msks[0] if msks else None
 
 
 def _extract_protocol_id(text: str) -> Optional[int]:
@@ -428,17 +474,30 @@ def parse(text: str) -> Optional[dict]:
     if _STAT_KW_RE.search(low):
         period, t2 = _extract_period(t)
         rtype, t2 = _extract_stat_type(t2)
-        msk = _extract_msk(t2)
+        msks = extract_msk_list(t2)
+        msk = msks[0] if msks else None
         pid = _extract_protocol_id(t2)
         mid = _ANY_ID_RE.search(t2)
         numbers = _extract_numbers(_strip_msk_and_protocol(t2), pid)
-        if msk is None and rtype is None:
+        if msks:
+            # хвостовые МСК из перечня не должны попадать в номера резонаторов:
+            # «26-6597» ловим и как «6597» (без префикса) — парсер номеров
+            # откусывает цифровые группы у МСК с разделителями
+            msk_cf = set()
+            for m in msks:
+                msk_cf.add(m.casefold())
+                for part in re.split(r"[^0-9A-Za-zА-Яа-яЁё]+", m):
+                    if len(part) >= 2:
+                        msk_cf.add(part.casefold())
+            numbers = [n for n in (numbers or []) if n.casefold() not in msk_cf]
+        if not msks and rtype is None:
             # «статистика по спецификации РК507-…» — агрегат по всем МСК
             numbers = [n for n in (numbers or []) if not n.isdigit()] or None
         fields = _extract_stat_fields(t2)
         return {"intent": "stat", "params": {
             "msk": msk,
-            "spc": code_val if msk is None and rtype is None
+            "msks": msks or None,
+            "spc": code_val if not msks and rtype is None
                    and not numbers else None,
             "numbers": numbers or None,
             "measure_id": int(mid.group(1)) if mid else None,

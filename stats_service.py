@@ -46,6 +46,8 @@ _MAX_SECTIONS = 10
 _MIN_VALUES_FOR_DENSITY = 5
 # сколько кандидатов МСК проверяем построчно при неоднозначном совпадении
 _MAX_MSK_CANDIDATES = 10
+# максимум МСК в одном запросе статистики («статистика мск A, B, C …»)
+_MAX_MSKS_IN_REQUEST = 10
 
 # Температурные экстремумы в psidata (extr_1/extr_2) имеют валидный диапазон
 # [-60, +150] °C — значения вне него считаются отсутствующими/мусорными.
@@ -134,16 +136,44 @@ def _resolve_spc_for_query(spc: str) -> tuple[str, str]:
     return spc_name, spc_text
 
 
+def _build_msk_condition(msks: list[str],
+                         measure_ids: Optional[dict[str, int]]) -> tuple[str, dict]:
+    """Условие WHERE для набора МСК (с индивидуальными замерами).
+
+    Для каждого МСК — либо его выбранный замер (measure_ids), либо все
+    его строки. Возвращает (sql-фрагмент, параметры :m0.. :mid0..).
+    """
+    or_parts, params = [], {}
+    for i, m in enumerate(msks):
+        mid = (measure_ids or {}).get(m)
+        if mid is not None:
+            or_parts.append(
+                f"(`MSK` = :m{i} AND COALESCE(`Measure_ID`, 0) = :mid{i})")
+            params[f"m{i}"] = m
+            params[f"mid{i}"] = int(mid)
+        else:
+            or_parts.append(f"`MSK` = :m{i}")
+            params[f"m{i}"] = m
+    return "(" + " OR ".join(or_parts) + ")", params
+
+
 def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                 measure_id: Optional[int], spc: Optional[str] = None,
                 spc_names: Optional[list[str]] = None,
                 date_from: Optional[str] = None,
-                date_to: Optional[str] = None) -> dict:
-    """Строки psidata (ПСИ-замеры) с фолбэком по МСК и фильтрами периода."""
+                date_to: Optional[str] = None,
+                msks: Optional[list[str]] = None,
+                measure_ids: Optional[dict[str, int]] = None) -> dict:
+    """Строки psidata (ПСИ-замеры) с фолбэком по МСК и фильтрами периода.
+
+    Несколько МСК (msks): каждый МСК разрешается по-отдельности (точное
+    совпадение, затем фолбэк по разделителям/подстроке), после чего делается
+    общая выборка; measure_ids — словарь «МСК -> выбранный замер» (после
+    выбора пользователем), тогда каждый МСК фильтруется по своему замеру.
+    """
+    msks = [m for m in (msks or []) if m][:_MAX_MSKS_IN_REQUEST] or None
+    single_msk = None if msks else msk
     cond, params = [], {}
-    if msk:
-        cond.append("`MSK` = :msk")
-        params["msk"] = msk
     if spc:
         spc_name, spc_text = _resolve_spc_for_query(spc)
         cond.append("(`Spc` = :spc OR `Spc` = :spc_text OR `Spc` = :spc_raw)")
@@ -170,6 +200,84 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
     if date_to:
         cond.append("`Date` < :date_to")
         params["date_to"] = date_to
+
+    fuzzy_resolved: dict[str, str] = {}
+    if msks:
+        # --- несколько МСК: резолвим каждый по-отдельности до выборки ------
+        resolved_list: list[str] = []
+        missing: list[str] = []
+        ambiguous: list[str] = []
+        for m in msks:
+            resolved, err, is_ambiguous = _resolve_one_msk(
+                m, cond, params, measure_ids)
+            if err is not None:
+                return err
+            if is_ambiguous:
+                ambiguous.append(m)
+                continue
+            if resolved is None:
+                missing.append(m)
+                continue
+            if resolved not in resolved_list:
+                resolved_list.append(resolved)
+            if resolved != m:
+                fuzzy_resolved[m] = resolved
+        if ambiguous:
+            log.warning("psidata: подстроки соответствуют нескольким МСК: %s",
+                        ", ".join(ambiguous))
+            return {"error": "Подстрока соответствует нескольким МСК: "
+                             + ", ".join(ambiguous[:10]),
+                    "msk_variants": ambiguous,
+                    "hint": "Укажите МСК точнее, например: "
+                            f"«статистика мск {ambiguous[0]}»"}
+        if missing:
+            close_all: list[str] = []
+            for m in missing[:3]:
+                close = search_msk_variants(m) or []
+                close_all.extend(c for c in close if c not in close_all)
+            err = {"error": "В psidata нет записей для МСК: "
+                             + ", ".join(missing[:10]),
+                   "hint": "Пример: статистика мск 456, "
+                           "статистика тип РК450 за 2024"}
+            if close_all:
+                err["msk_variants"] = close_all
+            log.warning("psidata: МСК не найдены: %s; похожие: %s",
+                        ", ".join(missing), ", ".join(close_all[:10]))
+            return err
+        msk_cond, msk_params = _build_msk_condition(
+            resolved_list,
+            {fuzzy_resolved.get(q, q): (measure_ids or {}).get(q)
+             for q in list(fuzzy_resolved) + resolved_list})
+        cond.insert(0, msk_cond)
+        params = {**msk_params, **params}
+        where = " WHERE " + " AND ".join(cond) if cond else ""
+        sql = (f"SELECT * FROM `{SETTINGS.psidata_table}`{where} "
+               f"ORDER BY `N` LIMIT :limit")
+        params["limit"] = _MAX_ROWS
+        log.info("psidata: выборка для статистики — условия: %s | параметры: %s",
+                 " AND ".join(cond) if cond else "(все строки)",
+                 {k: v for k, v in params.items() if k != "limit"})
+        try:
+            rows = db.fetchall(sql, params)
+        except Exception as e:                          # noqa: BLE001
+            log.warning("psidata: ошибка выборки статистики: %s", e)
+            return db.db_error(e)
+        log.info("psidata: найдено строк: %d (МСК: %s)", len(rows),
+                 ", ".join(resolved_list))
+        if not rows:
+            return {"error": "В psidata нет записей для заданных условий "
+                             f"(МСК «{', '.join(msks)}»)",
+                    "hint": "Пример: статистика мск 456, статистика тип "
+                            "РК450 за 2024, статистика JN4450-JN4455"}
+        out = {"rows": rows, "msk_resolved": None}
+        if fuzzy_resolved:
+            out["msks_resolved"] = fuzzy_resolved
+        return out
+
+    # --- одиночный МСК / без МСК ------------------------------------------
+    if single_msk:
+        cond.insert(0, "`MSK` = :msk")
+        params["msk"] = single_msk
     where = " WHERE " + " AND ".join(cond) if cond else ""
     sql = (f"SELECT * FROM `{SETTINGS.psidata_table}`{where} "
            f"ORDER BY `N` LIMIT :limit")
@@ -185,16 +293,16 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
     log.info("psidata: найдено строк: %d", len(rows))
     fuzzy: Optional[dict] = None
     msk_resolved: Optional[str] = None
-    if not rows and msk:
+    if not rows and single_msk:
         # точное равенство МСК не нашло — подстрочный и «нечувствительный к
         # разделителям» поиск («26-6538» должен ловить «26–6538», «26 - 6538»,
         # «26.6538», «26-6538****» и т.п.). Фолбэк применяется и при заданном
         # замере/номерах/спец/периоде: иначе повторная выборка после выбора
         # замера промахивалась бы мимо точного совпадения.
-        fuzzy = search_msk_fuzzy(msk)
+        fuzzy = search_msk_fuzzy(single_msk)
         variants = fuzzy["variants"]
         log.info("psidata: МСК %r точным совпадением не найден; "
-                 "LIKE-шаблоны %s -> варианты: %s", msk,
+                 "LIKE-шаблоны %s -> варианты: %s", single_msk,
                  fuzzy["patterns"], variants[:10] or "нет")
         picked: Optional[str] = None
         if len(variants) == 1:
@@ -216,8 +324,9 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                     break
             if len(matched) > 1:
                 log.warning("psidata: подстрока «%s» соответствует нескольким "
-                            "МСК: %s", msk, ", ".join(matched[:10]))
-                return {"error": f"Подстрока «{msk}» соответствует нескольким МСК",
+                            "МСК: %s", single_msk, ", ".join(matched[:10]))
+                return {"error": f"Подстрока «{single_msk}» соответствует "
+                                 "нескольким МСК",
                         "msk_variants": matched,
                         "hint": "Укажите МСК точнее, например: "
                                 f"«статистика мск {matched[0]}»"}
@@ -225,7 +334,7 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
         if picked:
             msk_resolved = picked
             log.info("psidata: для МСК %r выбран вариант «%s», повторная выборка",
-                     msk, picked)
+                     single_msk, picked)
             params["msk"] = picked
             try:
                 rows = db.fetchall(sql, params)
@@ -235,18 +344,18 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
             log.info("psidata: повторная выборка по «%s» — строк: %d",
                      picked, len(rows))
     if not rows:
-        searched = (f" (МСК «{msk}»)" if msk else "")
+        searched = (f" (МСК «{single_msk}»)" if single_msk else "")
         log.warning("psidata: статистика — нет записей для заданных условий%s; "
                     "проверенные LIKE-шаблоны: %s",
                     searched, (fuzzy or {}).get("patterns") or "—")
         err = {"error": f"В psidata нет записей для заданных условий{searched}",
                "hint": "Пример: статистика мск 456, статистика тип РК450 "
                        "за 2024, статистика JN4450-JN4455"}
-        if msk:
+        if single_msk:
             # если фаззи-поиск уже выполнялся, его варианты — и есть «похожие»;
             # иначе (фолбэк не запускался: МСК не задан в запросе) ищем отдельно
             close = fuzzy["variants"] if fuzzy is not None \
-                else (search_msk_variants(msk) or [])
+                else (search_msk_variants(single_msk) or [])
             if close:
                 err["msk_variants"] = close
                 err["hint"] = ("Похожие МСК в psidata: "
@@ -257,23 +366,98 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
     return {"rows": rows, "msk_resolved": msk_resolved}
 
 
-def _choose_measures(rows: list[dict]) -> Optional[list[dict]]:
-    """Несколько замеров у МСК без указания конкретного -> предложить выбор."""
-    measures: dict[int, dict] = {}
+def _resolve_one_msk(msk: str, cond: list[str], base_params: dict,
+                     measure_ids: Optional[dict[str, int]]
+                     ) -> tuple[Optional[str], Optional[dict], bool]:
+    """Разрешить один МСК из перечня с остальными условиями выборки.
+
+    Возвращает (resolved, error_dict, ambiguous). Проверяет: точное
+    совпадение -> фолбэк search_msk_fuzzy с проверкой строк по остальным
+    условиям (замер/номера/спец/период).
+    """
+    probe_cond = ["`MSK` = :msk"] + list(cond)
+    probe_sql = (f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
+                 + " AND ".join(probe_cond) + " LIMIT 1")
+
+    def _probe(value: str) -> bool:
+        probe_params = dict(base_params)
+        probe_params["msk"] = value
+        mid = (measure_ids or {}).get(msk) \
+            or (measure_ids or {}).get(value)
+        if mid is not None:
+            probe_params["mid"] = int(mid)
+            probe_sql_m = (f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
+                           "`MSK` = :msk AND COALESCE(`Measure_ID`, 0) = :mid"
+                           + (" AND " + " AND ".join(cond) if cond else "")
+                           + " LIMIT 1")
+            try:
+                return bool(db.fetchall(probe_sql_m, probe_params))
+            except Exception as e:                      # noqa: BLE001
+                log.warning("psidata: проба МСК «%s»: %s", value, e)
+                return False
+        try:
+            return bool(db.fetchall(probe_sql, probe_params))
+        except Exception as e:                          # noqa: BLE001
+            log.warning("psidata: проба МСК «%s»: %s", value, e)
+            return False
+
+    if _probe(msk):
+        return msk, None, False
+    fuzzy = search_msk_fuzzy(msk)
+    variants = fuzzy["variants"]
+    log.info("psidata: МСК %r точным совпадением не найден; LIKE-шаблоны %s "
+             "-> варианты: %s", msk, fuzzy["patterns"], variants[:10] or "нет")
+    if not variants:
+        return None, None, False
+    if len(variants) == 1 and _probe(variants[0]):
+        return variants[0], None, False
+    matched: list[str] = []
+    for cand in variants[:_MAX_MSK_CANDIDATES]:
+        if _probe(cand):
+            matched.append(cand)
+        if len(matched) > 1:
+            break
+    if len(matched) > 1:
+        return None, None, True
+    if len(matched) == 1:
+        return matched[0], None, False
+    return None, None, False
+
+
+def _choose_measures(rows: list[dict],
+                     msks: Optional[list[str]] = None) -> Optional[dict]:
+    """Несколько замеров у МСК без указания конкретного -> предложить выбор.
+
+    Для одного МСК — список замеров как раньше. Для нескольких МСК —
+    словарь «МСК -> [замеры]», показывая только МСК с 2+ замерами;
+    если ни у одного МСК нет неоднозначности, считаем агрегат без выбора.
+    """
+    by_msk: dict[str, dict[int, dict]] = {}
     for r in rows:
+        msk_key = str(r.get("MSK") or "").strip() or "—"
         mid = r.get("Measure_ID") or 0
-        item = measures.setdefault(int(mid), {"measure_id": int(mid) or None,
-                                              "date": "", "count": 0,
-                                              "numbers": []})
+        grp = by_msk.setdefault(msk_key, {})
+        item = grp.setdefault(int(mid), {"measure_id": int(mid) or None,
+                                         "date": "", "count": 0,
+                                         "numbers": []})
         item["count"] += 1
         item["date"] = item["date"] or str(r.get("Date") or "")[:16]
         n = str(r.get("N") or "").strip()
         if n:
             item["numbers"].append(n)
-    if len(measures) <= 1 or any(m["measure_id"] is None for m in measures.values()):
-        # один замер или замеры без Measure_ID — считаем агрегат без выбора
+    ambiguous = {m: sorted(g.values(), key=lambda x: x["measure_id"] or 0)
+                 for m, g in by_msk.items() if len(g) > 1}
+    if not ambiguous:
         return None
-    return sorted(measures.values(), key=lambda m: m["measure_id"])
+    if any(item["measure_id"] is None
+           for grp in ambiguous.values() for item in grp):
+        # замеры без Measure_ID — считаем агрегат без выбора
+        return None
+    if len(ambiguous) == 1 and not (msks and len(msks) > 1):
+        msk_key, measures = next(iter(ambiguous.items()))
+        return {"measures": measures, "msk": msk_key}
+    # в перечне МСК (или несколько неоднозначных) — выбор по каждому МСК
+    return {"by_msk": {m: g for m, g in ambiguous.items()}}
 
 
 def _param_stats(values: list[float], vmin, vmax, rnd: Optional[int]) -> dict:
@@ -667,27 +851,35 @@ def compute_stats(msk: Optional[str] = None,
                   spc: Optional[str] = None,
                   rtype: Optional[str] = None,
                   date_from: Optional[str] = None,
-                  date_to: Optional[str] = None) -> dict:
+                  date_to: Optional[str] = None,
+                  msks: Optional[list[str]] = None,
+                  measure_ids: Optional[dict[str, int]] = None) -> dict:
     """
     Статистика ПСИ-измерений по параметрам спецификации и таблицы psidata.
 
-    Выборка: МСК / номера резонаторов / ID замера / спецификация /
-    тип резонаторов (NameR), опционально за период (date_from..date_to,
-    date_to не включается). Без указания параметров считаются F/R.
-    Тип из нескольких спецификаций -> секция на каждую спецификацию.
+    Выборка: МСК / несколько МСК (msks) / номера резонаторов / ID замера /
+    спецификация / тип резонаторов (NameR), опционально за период
+    (date_from..date_to, date_to не включается). Без указания параметров
+    считаются F/R. Тип из нескольких спецификаций -> секция на каждую
+    спецификацию; несколько МСК -> секция на каждый МСК (и замер).
+    measure_ids — «МСК -> выбранный замер» после выбора пользователем.
     """
     want_fields = [f for f in (fields or ([field] if field else [])) if f]
-    log.info("Статистика: запрос — МСК=%r, номеров=%d, замер=%r, спец=%r, "
-             "тип=%r, параметры=%s, период=%s..%s",
-             msk, len(numbers or []), measure_id, spc, rtype,
+    if not msks and msk:
+        msks = [msk]
+    log.info("Статистика: запрос — МСК=%r, МСК-список=%r, номеров=%d, "
+             "замер=%r, замеры=%r, спец=%r, тип=%r, параметры=%s, период=%s..%s",
+             msk, msks, len(numbers or []), measure_id,
+             measure_ids or {}, spc, rtype,
              want_fields or "(по умолчанию Fr/R)", date_from, date_to)
-    if not msk and not numbers and not measure_id and not spc and not rtype:
+    if not msks and not numbers and not measure_id and not spc and not rtype:
         log.warning("Статистика: пустой запрос — не заданы МСК/номера/замер/"
                     "спецификация/тип")
         return {"error": "Нужны МСК, номера резонаторов, ID замера, "
                          "спецификация или тип резонаторов",
-                "hint": "Пример: статистика мск 456, статистика мск 456 Tmax/Tmin, "
-                        "статистика тип РК450 за 2024, статистика JN4450-JN4460"}
+                "hint": "Пример: статистика мск 456, статистика мск 456 "
+                        "Tmax/Tmin, статистика мск 26-6537, 26-6597 по Tmin, "
+                        "статистика тип РК450 за 2024, статистика JN4450-JN4455"}
     spc_names: Optional[list[str]] = None
     type_name: Optional[str] = None
     if rtype:
@@ -698,57 +890,96 @@ def compute_stats(msk: Optional[str] = None,
         spc_names = t["names"]
         type_name = t["type"]
         log.info("Статистика: тип %r -> спецификации: %s", rtype, spc_names)
-    res = _fetch_rows(msk, numbers, measure_id, spc=spc, spc_names=spc_names,
-                      date_from=date_from, date_to=date_to)
+    multi_msk = bool(msks and len(msks) > 1)
+    res = _fetch_rows(None if multi_msk else msk, numbers, measure_id,
+                      spc=spc, spc_names=spc_names,
+                      date_from=date_from, date_to=date_to,
+                      msks=msks if multi_msk else None,
+                      measure_ids=measure_ids)
     if res.get("error"):
         log.warning("Статистика: выборка не удалась — %s (hint: %s)",
                     res["error"], res.get("hint"))
         return res
     rows: list[dict] = res["rows"]
     msk_resolved: Optional[str] = res.get("msk_resolved")
-    if msk_resolved and msk_resolved != msk:
+    msks_resolved: dict[str, str] = res.get("msks_resolved") or {}
+    if msks:
+        # подставляем разрешённые варианты МСК (как записано в psidata)
+        msks = [msks_resolved.get(m, m) for m in msks]
+        if multi_msk:
+            msk = None
+        elif msks:
+            msk = msks[0]
+    elif msk_resolved and msk_resolved != msk:
         # вариант, реально записанный в psidata («26-6538****» и т.п.), —
         # используем его дальше и показываем пользователю
         log.info("Статистика: МСК %r разрешён как «%s» (значение в psidata)",
                  msk, msk_resolved)
         msk = msk_resolved
     period = bool(date_from or date_to)
-    if measure_id is None and not spc and not rtype and not period:
-        measures = _choose_measures(rows)
-        if measures:
+    if measure_id is None and not spc and not rtype and not period \
+            and not measure_ids:
+        choice = _choose_measures(rows, msks=msks)
+        if choice:
+            if "by_msk" in choice:
+                log.info("Статистика: несколько замеров у нескольких МСК — "
+                         "запрошен выбор по каждому МСК")
+                return {"choose_measures_msk": choice["by_msk"],
+                        "msks": msks,
+                        "msks_resolved": msks_resolved or None,
+                        "hint": "У одного или нескольких МСК несколько "
+                                "замеров — укажите замер для каждого"}
+            measures = choice["measures"]
             log.info("Статистика: МСК %r имеет %d замеров — запрошен выбор",
-                     msk, len(measures))
-            return {"choose_measures": measures, "msk": msk,
+                     choice["msk"], len(measures))
+            return {"choose_measures": measures, "msk": choice["msk"],
                     "msk_resolved": msk_resolved,
+                    "msks_resolved": msks_resolved or None,
                     "hint": "Укажите номер замера — статистика считается по "
                             "одному замеру, чтобы не смешивать разные даты"}
 
     field_map = _load_field_map()
     log.info("Статистика: карта колонок psidata — %d параметров", len(field_map))
     spc_meta = _load_spc_meta()
-    grouped: dict[str, list[dict]] = {}
+    grouped: dict[tuple, list[dict]] = {}
     for r in rows:
-        grouped.setdefault(str(r.get("Spc") or "").strip(), []).append(r)
+        spc_raw = str(r.get("Spc") or "").strip()
+        msk_key = str(r.get("MSK") or "").strip()
+        if multi_msk:
+            grouped.setdefault((msk_key, spc_raw), []).append(r)
+        else:
+            grouped.setdefault(("", spc_raw), []).append(r)
     sections: list[dict] = []
     errors: list[str] = []
     hints: list[str] = []
-    for spc_raw in list(grouped)[:_MAX_SECTIONS]:
-        sec = _section_stats(grouped[spc_raw], want_fields, field_map, spc_meta)
+    keys = list(grouped)
+    if multi_msk:
+        msk_order = {m: i for i, m in enumerate(msks or [])}
+        keys.sort(key=lambda k: (msk_order.get(k[0], 999), k[0], k[1]))
+    for key in keys[:_MAX_SECTIONS]:
+        sec_rows = grouped[key]
+        if multi_msk:
+            for r in sec_rows:
+                # секция помнит свой МСК для шапки
+                r.setdefault("_msk", key[0])
+        sec = _section_stats(sec_rows, want_fields, field_map, spc_meta)
         if sec.get("error"):
-            log.warning("Статистика: секция %r — %s", spc_raw, sec["error"])
+            log.warning("Статистика: секция %r — %s", key, sec["error"])
             errors.append(sec["error"])
             if sec.get("hint"):
                 hints.append(sec["hint"])
             continue
         if sec.get("notes"):
             errors.extend(sec["notes"])
+        if multi_msk:
+            sec["msk"] = key[0]
         sections.append(sec)
         log.info("Статистика: секция %r — записей %d, параметры: %s",
-                 spc_raw, sec.get("records", 0),
+                 key, sec.get("records", 0),
                  ", ".join(f"{p}(N={sec['stats'][p]['n']})"
                            for p in sec.get("order") or []))
     if len(grouped) > _MAX_SECTIONS:
-        errors.append(f"Показаны первые {_MAX_SECTIONS} спецификаций из "
+        errors.append(f"Показаны первые {_MAX_SECTIONS} групп из "
                       f"{len(grouped)}")
     if not sections:
         log.warning("Статистика: ни одной секции не рассчитано — %s",
@@ -764,10 +995,12 @@ def compute_stats(msk: Optional[str] = None,
     records = sum(s["records"] for s in sections)
     log.info("Статистика: расчёт завершён — секций %d, записей %d "
              "(МСК=%r, тип=%r, период=%s..%s)",
-             len(sections), records, msk, type_name or rtype, date_from, date_to)
-    return {
+             len(sections), records, msks or msk, type_name or rtype,
+             date_from, date_to)
+    out = {
         # МСК показываем, только если пользователь его задал
         "msk": msk or "",
+        "msks": msks if multi_msk else None,
         "rtype": type_name or rtype,
         "period_from": date_from,
         "period_to": _shift_day(date_to),
@@ -776,6 +1009,7 @@ def compute_stats(msk: Optional[str] = None,
         "truncated": len(rows) >= _MAX_ROWS,
         "notes": errors or None,
     }
+    return out
 
 
 def _shift_day(date_to: Optional[str]) -> Optional[str]:
@@ -827,7 +1061,9 @@ def format_stats_message(res: dict) -> str:
     head_parts = []
     if res.get("rtype"):
         head_parts.append(f"Тип: *{res['rtype']}*")
-    if res.get("msk"):
+    if res.get("msks"):
+        head_parts.append("МСК: *" + ", ".join(res["msks"]) + "*")
+    elif res.get("msk"):
         head_parts.append(f"МСК: *{res['msk']}*")
     period = format_period(res.get("period_from"), res.get("period_to"))
     if period:
@@ -861,6 +1097,8 @@ def format_stats_message(res: dict) -> str:
 def _format_section(sec: dict) -> list[str]:
     lines: list[str] = []
     sub = [f"📋 *{sec.get('spc') or '—'}*"]
+    if sec.get("msk"):
+        sub.append(f"МСК: *{sec['msk']}*")
     if sec.get("measure_id"):
         sub.append(f"замер `{sec['measure_id']}`")
     if sec.get("date"):
