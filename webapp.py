@@ -132,6 +132,16 @@ ENV_DEFAULTS: dict[str, str] = {
     "DB_AUTH_COL_ROLE": "Role",
 }
 
+# Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
+# default в config.py, в SQL уходит пустое имя таблицы и MySQL возвращает
+# ошибку 1103 "Incorrect table name ''" (пустая строка "DB_..._TABLE="
+# появляется в .env, если очистить поле в веб-консоли и сохранить).
+# Поэтому пустое значение при чтении/сохранении заменяется дефолтом.
+TABLE_KEYS_NONEMPTY = {
+    "DB_SPEC_TABLE", "DB_PSIDATA_TABLE", "DB_PSIDATA_TEMP_TABLE",
+    "DB_SPC_MAP_TABLE", "DB_PSIDATA_MAP_TABLE", "DB_PROTOCOL_HEADER_TABLE",
+}
+
 
 def _env_file_path() -> Path:
     """.env рядом с main.py или .exe (не cwd!)."""
@@ -175,6 +185,11 @@ def get_raw_settings() -> dict[str, str]:
         elif os.environ.get(key) is not None:
             merged[key] = str(os.environ[key]).strip()
         else:
+            merged[key] = ENV_DEFAULTS.get(key, "")
+    # имена таблиц с пустым значением показываем как дефолт:
+    # пустое имя таблицы в SQL недопустимо (MySQL 1103)
+    for key in TABLE_KEYS_NONEMPTY:
+        if not merged.get(key):
             merged[key] = ENV_DEFAULTS.get(key, "")
     return merged
 
@@ -222,8 +237,21 @@ def save_settings(updates: dict[str, str],
                 os.environ[key] = incoming.strip()
         elif key in updates:
             val = str(updates[key]).strip()
+            # пустое имя таблицы заменяем дефолтом: иначе после очистки
+            # поля в .env уходит строка "DB_..._TABLE=", и бот падает
+            # с MySQL 1103 "Incorrect table name ''"
+            if key in TABLE_KEYS_NONEMPTY and not val:
+                val = ENV_DEFAULTS.get(key, "")
             next_env[key] = val
             os.environ[key] = val
+
+    # самолечение уже записанных пустых имён таблиц: если в .env была
+    # строка "DB_..._TABLE=", при очередном сохранении она заменяется
+    # дефолтом и os.environ синхронизируется
+    for key in TABLE_KEYS_NONEMPTY:
+        if not (next_env.get(key) or "").strip():
+            next_env[key] = ENV_DEFAULTS.get(key, "")
+            os.environ[key] = next_env[key]
 
     lines: list[str] = [
         "# Конфигурация RocketBot (управляется через веб-консоль / .env)",

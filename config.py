@@ -49,6 +49,18 @@ def _get(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def _get_table(name: str, default: str) -> str:
+    """Имя таблицы из окружения; пустое значение считается «не задано».
+
+    Веб-консоль сохраняет ВСЕ ключи в .env, включая пустые: строка вида
+    "DB_PROTOCOL_HEADER_TABLE=" создаёт переменную окружения с пустым
+    значением, _get вернёт её вместо default, и в SQL уйдёт пустое имя
+    таблицы -> MySQL 1103 "Incorrect table name ''". Поэтому для имён
+    таблиц пустое значение перекрывается значением по умолчанию.
+    """
+    return _get(name) or default
+
+
 def _get_int(name: str, default: int) -> int:
     try:
         return int(_get(name, str(default)))
@@ -93,14 +105,18 @@ class Settings:
     )
 
     # --- Схема данных (при несовпадении имён таблиц правится здесь/в .env) --
-    psidata_table: str = _get("DB_PSIDATA_TABLE", "psidata")
-    psidata_temp_table: str = _get("DB_PSIDATA_TEMP_TABLE", "psidatatemp")
+    # Имена таблиц читаются через _get_table: пустое значение в .env
+    # (строка "DB_..._TABLE=" из веб-консоли) не перекрывает default —
+    # иначе в SQL уходит пустое имя таблицы (MySQL 1103).
+    psidata_table: str = _get_table("DB_PSIDATA_TABLE", "psidata")
+    psidata_temp_table: str = _get_table("DB_PSIDATA_TEMP_TABLE", "psidatatemp")
     # алиас, используемый protocol_service.load_temperatures
     psidatatemp_table: str = psidata_temp_table
-    spec_table: str = _get("DB_SPEC_TABLE", "specification")
-    spc_map_table: str = _get("DB_SPC_MAP_TABLE", "spc_map_table")
-    psidata_map_table: str = _get("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
-    protocol_header_table: str = _get("DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
+    spec_table: str = _get_table("DB_SPEC_TABLE", "specification")
+    spc_map_table: str = _get_table("DB_SPC_MAP_TABLE", "spc_map_table")
+    psidata_map_table: str = _get_table("DB_PSIDATA_MAP_TABLE", "psidata_map_table")
+    protocol_header_table: str = _get_table(
+        "DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
 
     # --- Веб-консоль (Web UI) ------------------------------------------------
     # Собственный HTTP-сервер консоли запускается автоматически вместе с ботом
