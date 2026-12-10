@@ -494,9 +494,20 @@ def parse(text: str) -> Optional[dict]:
             # «статистика по спецификации РК507-…» — агрегат по всем МСК
             numbers = [n for n in (numbers or []) if not n.isdigit()] or None
         fields = _extract_stat_fields(t2)
+        # режим объединения при нескольких МСК: «общая»/«сводная»/«одна» vs
+        # «раздельно»/«отдельно»/«по каждому мск» (только для перечня МСК)
+        mode = None
+        if msks and len(msks) > 1:
+            if re.search(r"\b(?:общая|общую|общие|сводн\w+|одна|одной|"
+                         r"объедин[её]нн\w+|вместе|вс[её] вместе)\b", t2, re.I):
+                mode = "combined"
+            elif re.search(r"\b(?:раздельн\w+|отдельн\w+|по каждому|"
+                          r"кажд\w+ мск|по очереди)\b", t2, re.I):
+                mode = "split"
         return {"intent": "stat", "params": {
             "msk": msk,
             "msks": msks or None,
+            "mode": mode,
             "spc": code_val if not msks and rtype is None
                    and not numbers else None,
             "numbers": numbers or None,

@@ -136,21 +136,35 @@ def _resolve_spc_for_query(spc: str) -> tuple[str, str]:
     return spc_name, spc_text
 
 
+def _measure_ref_sql(param_name: str, value) -> tuple[str, dict]:
+    """Условие выбора замера: int -> Measure_ID, строка -> дата замера.
+
+    Замеры без/с совпадающим Measure_ID различаются датой — выбранный
+    пользователем замер задаётся либо ID, либо датой.
+    """
+    if isinstance(value, int):
+        return (f"(COALESCE(`Measure_ID`, 0) = :{param_name})",
+                {param_name: value})
+    date = str(value).strip()
+    return (f"(LEFT(`Date`, {len(date)}) = :{param_name})",
+            {param_name: date})
+
+
 def _build_msk_condition(msks: list[str],
-                         measure_ids: Optional[dict[str, int]]) -> tuple[str, dict]:
+                         measure_ids: Optional[dict]) -> tuple[str, dict]:
     """Условие WHERE для набора МСК (с индивидуальными замерами).
 
-    Для каждого МСК — либо его выбранный замер (measure_ids), либо все
-    его строки. Возвращает (sql-фрагмент, параметры :m0.. :mid0..).
+    Для каждого МСК — либо его выбранный замер (measure_ids: int-ID или
+    дата), либо все его строки. Возвращает (sql-фрагмент, параметры).
     """
     or_parts, params = [], {}
     for i, m in enumerate(msks):
         mid = (measure_ids or {}).get(m)
-        if mid is not None:
-            or_parts.append(
-                f"(`MSK` = :m{i} AND COALESCE(`Measure_ID`, 0) = :mid{i})")
+        if mid is not None and mid != "":
+            ref_sql, ref_params = _measure_ref_sql(f"mid{i}", mid)
+            or_parts.append(f"(`MSK` = :m{i} AND {ref_sql})")
             params[f"m{i}"] = m
-            params[f"mid{i}"] = int(mid)
+            params.update(ref_params)
         else:
             or_parts.append(f"`MSK` = :m{i}")
             params[f"m{i}"] = m
@@ -163,7 +177,7 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
                 date_from: Optional[str] = None,
                 date_to: Optional[str] = None,
                 msks: Optional[list[str]] = None,
-                measure_ids: Optional[dict[str, int]] = None) -> dict:
+                measure_ids: Optional[dict] = None) -> dict:
     """Строки psidata (ПСИ-замеры) с фолбэком по МСК и фильтрами периода.
 
     Несколько МСК (msks): каждый МСК разрешается по-отдельности (точное
@@ -186,9 +200,11 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
         cond.append(f"`Spc` IN ({ph})")
         for i, n in enumerate(uniq):
             params[f"sp{i}"] = n
-    if measure_id:
-        cond.append("COALESCE(`Measure_ID`, 0) = :mid")
-        params["mid"] = int(measure_id)
+    if measure_id is not None and measure_id != "":
+        # замер: int -> Measure_ID, строка (дата) -> выбор по дате замера
+        ref_sql, ref_params = _measure_ref_sql("mid", measure_id)
+        cond.append(ref_sql)
+        params.update(ref_params)
     if numbers:
         ph = ", ".join(f":n{i}" for i in range(len(numbers)))
         cond.append(f"UPPER(TRIM(`N`)) IN ({ph})")
@@ -367,7 +383,7 @@ def _fetch_rows(msk: Optional[str], numbers: Optional[list[str]],
 
 
 def _resolve_one_msk(msk: str, cond: list[str], base_params: dict,
-                     measure_ids: Optional[dict[str, int]]
+                     measure_ids: Optional[dict]
                      ) -> tuple[Optional[str], Optional[dict], bool]:
     """Разрешить один МСК из перечня с остальными условиями выборки.
 
@@ -375,29 +391,22 @@ def _resolve_one_msk(msk: str, cond: list[str], base_params: dict,
     совпадение -> фолбэк search_msk_fuzzy с проверкой строк по остальным
     условиям (замер/номера/спец/период).
     """
-    probe_cond = ["`MSK` = :msk"] + list(cond)
-    probe_sql = (f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
-                 + " AND ".join(probe_cond) + " LIMIT 1")
-
     def _probe(value: str) -> bool:
         probe_params = dict(base_params)
         probe_params["msk"] = value
         mid = (measure_ids or {}).get(msk) \
             or (measure_ids or {}).get(value)
-        if mid is not None:
-            probe_params["mid"] = int(mid)
-            probe_sql_m = (f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
-                           "`MSK` = :msk AND COALESCE(`Measure_ID`, 0) = :mid"
-                           + (" AND " + " AND ".join(cond) if cond else "")
-                           + " LIMIT 1")
-            try:
-                return bool(db.fetchall(probe_sql_m, probe_params))
-            except Exception as e:                      # noqa: BLE001
-                log.warning("psidata: проба МСК «%s»: %s", value, e)
-                return False
+        ref_sql, ref_params = "", {}
+        if mid is not None and mid != "":
+            ref_sql, ref_params = _measure_ref_sql("mid", mid)
+            probe_params.update(ref_params)
+        probe_sql_m = (f"SELECT * FROM `{SETTINGS.psidata_table}` WHERE "
+                       f"`MSK` = :msk AND {ref_sql or '1'}"
+                       + (" AND " + " AND ".join(cond) if cond else "")
+                       + " LIMIT 1")
         try:
-            return bool(db.fetchall(probe_sql, probe_params))
-        except Exception as e:                          # noqa: BLE001
+            return bool(db.fetchall(probe_sql_m, probe_params))
+        except Exception as e:                      # noqa: BLE001
             log.warning("psidata: проба МСК «%s»: %s", value, e)
             return False
 
@@ -424,34 +433,46 @@ def _resolve_one_msk(msk: str, cond: list[str], base_params: dict,
     return None, None, False
 
 
+def _measure_key(r: dict) -> tuple[int, str]:
+    """Ключ замера: (Measure_ID, дата). Замеры без ID различаются датой.
+
+    Реальные данные: у части замеров Measure_ID пуст или одинаков, а разные
+    замеры отличает только Date (например, 26-6497: 2024-11-14 и 2024-11-15).
+    """
+    mid = r.get("Measure_ID")
+    try:
+        mid_i = int(mid) if mid is not None and str(mid).strip() != "" else 0
+    except (TypeError, ValueError):
+        mid_i = 0
+    date = str(r.get("Date") or "")[:16].strip()
+    return (mid_i, date)
+
+
 def _choose_measures(rows: list[dict],
                      msks: Optional[list[str]] = None) -> Optional[dict]:
     """Несколько замеров у МСК без указания конкретного -> предложить выбор.
 
-    Для одного МСК — список замеров как раньше. Для нескольких МСК —
-    словарь «МСК -> [замеры]», показывая только МСК с 2+ замерами;
-    если ни у одного МСК нет неоднозначности, считаем агрегат без выбора.
+    Замер = (Measure_ID, дата): без ID или при одинаковых ID замеры
+    различаются датой. Для одного МСК — список замеров. Для нескольких
+    МСК — словарь «МСК -> [замеры]», только МСК с 2+ замерами; если ни
+    у одного нет неоднозначности, считаем агрегат без выбора.
     """
-    by_msk: dict[str, dict[int, dict]] = {}
+    by_msk: dict[str, dict[tuple[int, str], dict]] = {}
     for r in rows:
         msk_key = str(r.get("MSK") or "").strip() or "—"
-        mid = r.get("Measure_ID") or 0
+        mid_i, date = _measure_key(r)
         grp = by_msk.setdefault(msk_key, {})
-        item = grp.setdefault(int(mid), {"measure_id": int(mid) or None,
-                                         "date": "", "count": 0,
-                                         "numbers": []})
+        item = grp.setdefault((mid_i, date), {
+            "measure_id": mid_i or None, "date": date,
+            "count": 0, "numbers": []})
         item["count"] += 1
-        item["date"] = item["date"] or str(r.get("Date") or "")[:16]
         n = str(r.get("N") or "").strip()
         if n:
             item["numbers"].append(n)
-    ambiguous = {m: sorted(g.values(), key=lambda x: x["measure_id"] or 0)
+    ambiguous = {m: sorted(g.values(), key=lambda x: (x["measure_id"] or 0,
+                                                      x["date"]))
                  for m, g in by_msk.items() if len(g) > 1}
     if not ambiguous:
-        return None
-    if any(item["measure_id"] is None
-           for grp in ambiguous.values() for item in grp):
-        # замеры без Measure_ID — считаем агрегат без выбора
         return None
     if len(ambiguous) == 1 and not (msks and len(msks) > 1):
         msk_key, measures = next(iter(ambiguous.items()))
@@ -853,7 +874,8 @@ def compute_stats(msk: Optional[str] = None,
                   date_from: Optional[str] = None,
                   date_to: Optional[str] = None,
                   msks: Optional[list[str]] = None,
-                  measure_ids: Optional[dict[str, int]] = None) -> dict:
+                  measure_ids: Optional[dict] = None,
+                  mode: Optional[str] = None) -> dict:
     """
     Статистика ПСИ-измерений по параметрам спецификации и таблицы psidata.
 
@@ -861,17 +883,21 @@ def compute_stats(msk: Optional[str] = None,
     спецификация / тип резонаторов (NameR), опционально за период
     (date_from..date_to, date_to не включается). Без указания параметров
     считаются F/R. Тип из нескольких спецификаций -> секция на каждую
-    спецификацию; несколько МСК -> секция на каждый МСК (и замер).
-    measure_ids — «МСК -> выбранный замер» после выбора пользователем.
+    спецификацию. Несколько МСК: mode='combined' — одна объединённая
+    секция на спецификацию по всем МСК (по умолчанию), mode='split' —
+    секция на каждый МСК; без явного mode возвращается ask_mode.
+    measure_ids — «МСК -> выбранный замер (int-ID или дата)» после
+    выбора пользователем.
     """
     want_fields = [f for f in (fields or ([field] if field else [])) if f]
     if not msks and msk:
         msks = [msk]
     log.info("Статистика: запрос — МСК=%r, МСК-список=%r, номеров=%d, "
-             "замер=%r, замеры=%r, спец=%r, тип=%r, параметры=%s, период=%s..%s",
+             "замер=%r, замеры=%r, спец=%r, тип=%r, параметры=%s, период=%s..%s, "
+             "режим=%r",
              msk, msks, len(numbers or []), measure_id,
              measure_ids or {}, spc, rtype,
-             want_fields or "(по умолчанию Fr/R)", date_from, date_to)
+             want_fields or "(по умолчанию Fr/R)", date_from, date_to, mode)
     if not msks and not numbers and not measure_id and not spc and not rtype:
         log.warning("Статистика: пустой запрос — не заданы МСК/номера/замер/"
                     "спецификация/тип")
@@ -891,6 +917,13 @@ def compute_stats(msk: Optional[str] = None,
         type_name = t["type"]
         log.info("Статистика: тип %r -> спецификации: %s", rtype, spc_names)
     multi_msk = bool(msks and len(msks) > 1)
+    if multi_msk and mode not in ("combined", "split"):
+        # не задан режим объединения — спросить (одна общая или по каждому)
+        log.info("Статистика: %d МСК без указания режима — запрошен выбор "
+                 "(общая/раздельно)", len(msks))
+        return {"ask_mode": True, "msks": msks,
+                "fields": want_fields or None,
+                "hint": "Укажите режим: 1 — общая по всем МСК, 2 — раздельно"}
     res = _fetch_rows(None if multi_msk else msk, numbers, measure_id,
                       spc=spc, spc_names=spc_names,
                       date_from=date_from, date_to=date_to,
@@ -941,11 +974,13 @@ def compute_stats(msk: Optional[str] = None,
     field_map = _load_field_map()
     log.info("Статистика: карта колонок psidata — %d параметров", len(field_map))
     spc_meta = _load_spc_meta()
+    # grouped: combined — одна секция на спецификацию (все МСК вместе);
+    # split — по (МСК, спецификация)
     grouped: dict[tuple, list[dict]] = {}
     for r in rows:
         spc_raw = str(r.get("Spc") or "").strip()
         msk_key = str(r.get("MSK") or "").strip()
-        if multi_msk:
+        if multi_msk and mode == "split":
             grouped.setdefault((msk_key, spc_raw), []).append(r)
         else:
             grouped.setdefault(("", spc_raw), []).append(r)
@@ -953,12 +988,12 @@ def compute_stats(msk: Optional[str] = None,
     errors: list[str] = []
     hints: list[str] = []
     keys = list(grouped)
-    if multi_msk:
+    if multi_msk and mode == "split":
         msk_order = {m: i for i, m in enumerate(msks or [])}
         keys.sort(key=lambda k: (msk_order.get(k[0], 999), k[0], k[1]))
     for key in keys[:_MAX_SECTIONS]:
         sec_rows = grouped[key]
-        if multi_msk:
+        if multi_msk and mode == "split":
             for r in sec_rows:
                 # секция помнит свой МСК для шапки
                 r.setdefault("_msk", key[0])
@@ -971,7 +1006,7 @@ def compute_stats(msk: Optional[str] = None,
             continue
         if sec.get("notes"):
             errors.extend(sec["notes"])
-        if multi_msk:
+        if multi_msk and mode == "split":
             sec["msk"] = key[0]
         sections.append(sec)
         log.info("Статистика: секция %r — записей %d, параметры: %s",
@@ -994,13 +1029,27 @@ def compute_stats(msk: Optional[str] = None,
 
     records = sum(s["records"] for s in sections)
     log.info("Статистика: расчёт завершён — секций %d, записей %d "
-             "(МСК=%r, тип=%r, период=%s..%s)",
+             "(МСК=%r, тип=%r, режим=%s, период=%s..%s)",
              len(sections), records, msks or msk, type_name or rtype,
-             date_from, date_to)
+             mode or ("split" if multi_msk else "—"), date_from, date_to)
+    combined = bool(multi_msk and mode == "combined")
+    all_dates = {str(r.get("Date") or "")[:16] for r in rows} - {""}
+    for sec in sections:
+        if combined:
+            sec["msks_combined"] = sorted(
+                {str(r.get("MSK") or "").strip() for r in rows
+                 if str(r.get("MSK") or "").strip()})
+            # одна секция по всем МСК может объединять разные даты замеров —
+            # дату и ID замера из шапки убираем, чтобы не показывать
+            # одну из многих
+            if len(all_dates) > 1:
+                sec["date"] = ""
+            sec["measure_id"] = None
     out = {
         # МСК показываем, только если пользователь его задал
         "msk": msk or "",
         "msks": msks if multi_msk else None,
+        "mode": mode if multi_msk else None,
         "rtype": type_name or rtype,
         "period_from": date_from,
         "period_to": _shift_day(date_to),
@@ -1099,11 +1148,13 @@ def _format_section(sec: dict) -> list[str]:
     sub = [f"📋 *{sec.get('spc') or '—'}*"]
     if sec.get("msk"):
         sub.append(f"МСК: *{sec['msk']}*")
+    if sec.get("msks_combined"):
+        sub.append("МСК: *" + ", ".join(sec["msks_combined"]) + "*")
     if sec.get("measure_id"):
         sub.append(f"замер `{sec['measure_id']}`")
     if sec.get("date"):
         sub.append(f"`{sec['date']}`")
-    if sec.get("msk_count", 0) > 1:
+    if sec.get("msk_count", 0) > 1 and not sec.get("msks_combined"):
         sub.append(f"МСК: *{sec['msk_count']}*")
     lines.append(" · ".join(sub))
     lines.append(

@@ -40,7 +40,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `протокол pdf ID 42` — PDF сохранённого протокола
   • `тчх <номер>` / `график JN4450` — все замеры резонатора: спецификация с измерениями + графики ТЧХ и R прямо в чат
   • `статистика мск 456 [Tmax/Tmin | FL | C0 | Rmax-Rmin | все]` — статистика измерений ПСИ (N, мин/макс, среднее, медиана, СтОткл, выбросы IQR, брак по нормам); без параметра — F/R; + график плотности распределения
-  • `статистика мск 26-6537, 26-6597, 26-6601 [по Tmin]` — то же по нескольким МСК через запятую (и/или «и»); по каждому МСК — своя секция; если у какого-то МСК несколько замеров — бот спросит замер для каждого
+  • `статистика мск 26-6537, 26-6597, 26-6601 [по Tmin]` — то же по нескольким МСК через запятую (и/или «и»); бот спросит: одна общая сводка по всем МСК (или «общая» в запросе) либо раздельно по каждому МСК («раздельно»); если у какого-то МСК несколько замеров — бот спросит замер для каждого (замеры без ID различаются датой)
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
@@ -207,6 +207,11 @@ class CommandHandler:
                                   "success": True}
         if pend["kind"] == "msk":
             self._msk_flow(room_id, options[idx], pend.get("params") or {})
+        elif pend["kind"] == "stat_mode":
+            # выбрали режим объединения статистики нескольких МСК
+            stat_params = dict(pend.get("params") or {})
+            stat_params["mode"] = options[idx]
+            self._do_stat(room_id, stat_params)
         elif pend["kind"] == "stat_measure":
             stat_params = dict(pend.get("params") or {})
             stat_params["measure_id"] = options[idx]
@@ -330,8 +335,26 @@ class CommandHandler:
             fields=params.get("fields"),
             spc=params.get("spc"),
             rtype=params.get("rtype"),
+            mode=params.get("mode"),
             date_from=params.get("date_from"),
             date_to=params.get("date_to"))
+        if res.get("ask_mode"):
+            # несколько МСК без указания режима — спрашиваем: общая или раздельно
+            msks = res.get("msks") or []
+            self.client.send_long(room_id, (
+                f"Запрошено МСК: *{', '.join(msks)}*.\n"
+                "Как считать статистику?\n"
+                "  1. Общая — одна сводка по всем МСК вместе\n"
+                "  2. Раздельно — по каждому МСК своя секция\n"
+                "_(можно также писать «общая»/«раздельно» прямо в запросе)_"))
+            self._pending[room_id] = {
+                "kind": "stat_mode",
+                "options": ["combined", "split"],
+                "params": {k: v for k, v in params.items()
+                           if k not in ("measure_id", "spc")}}
+            log.info("Статистика: %d МСК — запрошен режим (общая/раздельно)",
+                     len(msks))
+            return
         if res.get("choose_measures_msk"):
             # несколько замеров у нескольких МСК — по каждому МСК отдельный
             # выбор: предлагаем выбрать для первого неоднозначного МСК,
@@ -347,8 +370,7 @@ class CommandHandler:
             lines = [f"МСК {res.get('msk') or '—'}: замеров "
                      f"{len(measures)}. Укажите номер замера:"]
             for i, mm in enumerate(measures, 1):
-                lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
-                             f" | {mm['date'] or '—'} | записей {mm['count']}")
+                lines.append(f"  {i}. {self._measure_label(mm)} | записей {mm['count']}")
             self.client.send_long(room_id, "\n".join(lines))
             pending_params = {k: v for k, v in params.items()
                               if k not in ("measure_id", "spc")}
@@ -365,7 +387,7 @@ class CommandHandler:
                         for m in pending_params["msks"]]
             self._pending[room_id] = {
                 "kind": "stat_measure",
-                "options": [mm["measure_id"] for mm in measures],
+                "options": [self._measure_key(mm) for mm in measures],
                 "params": pending_params}
             log.info("Статистика МСК %s (в psidata: %s): %d замеров → "
                      "ожидание выбора", params.get("msk"),
@@ -437,6 +459,23 @@ class CommandHandler:
                              + f", N={s['n']}"))
                 sent += 1
 
+    @staticmethod
+    def _measure_key(mm: dict):
+        """Ключ выбора замера: ID (int) или дата (для замеров без ID).
+
+        Замеры с NULL/одинаковым Measure_ID различаются датой — тогда
+        выбор задаётся строкой-датой.
+        """
+        if mm.get("measure_id") is not None:
+            return int(mm["measure_id"])
+        return str(mm.get("date") or "").strip()
+
+    @staticmethod
+    def _measure_label(mm: dict) -> str:
+        mid = mm.get("measure_id")
+        date = mm.get("date") or "—"
+        return f"ID {mid} | {date}" if mid is not None else f"дата {date}"
+
     def _ask_measure_for_msk(self, room_id: str, msk: str,
                              by_msk: dict, params: dict, res: dict) -> None:
         """Спросить замер для одного МСК из перечня (много-МСК запрос).
@@ -452,8 +491,7 @@ class CommandHandler:
                      f"{len(remaining)})")
         lines = [head + ":"]
         for i, mm in enumerate(measures, 1):
-            lines.append(f"  {i}. ID {mm['measure_id'] or '—'}"
-                         f" | {mm['date'] or '—'} | записей {mm['count']}")
+            lines.append(f"  {i}. {self._measure_label(mm)} | записей {mm['count']}")
         self.client.send_long(room_id, "\n".join(lines))
         pending_params = {k: v for k, v in params.items()
                           if k not in ("measure_id", "spc")}
@@ -469,7 +507,7 @@ class CommandHandler:
         self._pending[room_id] = {
             "kind": "stat_measure_msk",
             "msk": msk,
-            "options": [mm["measure_id"] for mm in measures],
+            "options": [self._measure_key(mm) for mm in measures],
             "by_msk": by_msk,
             "params": pending_params}
         log.info("Статистика: МСК %s из перечня (%d всего, замеров %d) → "

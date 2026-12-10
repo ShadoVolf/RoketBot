@@ -77,6 +77,12 @@ INTENTS: dict[str, dict] = {
                  "или типу резонаторов, за период"),
         "params": {"msk": "str", "msks": "list[str] (несколько МСК, если в "
                              "запросе перечислено больше одного)",
+                   "mode": "str (для нескольких МСК: \"combined\" — одна общая "
+                          "сводка по всем МСК вместе (слова «общая», "
+                          "«сводная», «вместе»), \"split\" — своя секция по "
+                          "каждому МСК (слова «раздельно», «отдельно», "
+                          "«по каждому»); если не указано — не задавать, "
+                          "бот спросит)",
                    "numbers": "list[str]",
                    "measure_id": "int",
                    "spc": "str (спецификация — агрегат по всем её МСК)",
@@ -115,6 +121,7 @@ _SYSTEM_PROMPT = """Ты — парсер команд ассистента по
   «протокол по мск 456 для JN4450-JN4451» -> {{"intent": "protocol_search", "params": {{"msk": "456", "numbers": ["JN4450", "JN4451"]}}}}
   «какая статистика по FL на мск 456» -> {{"intent": "stat", "params": {{"msk": "456", "fields": ["FL"]}}}}
   «статистика по мск 26-6537, 26-6597 по Tmin» -> {{"intent": "stat", "params": {{"msk": "26-6537", "msks": ["26-6537", "26-6597"], "fields": ["Tmin"]}}}}
+  «общая статистика по мск 26-6537, 26-6597 по Tmin» -> {{"intent": "stat", "params": {{"msk": "26-6537", "msks": ["26-6537", "26-6597"], "mode": "combined", "fields": ["Tmin"]}}}}
   «статистика по типу РК450 за 2024 год в pdf» -> {{"intent": "stat", "params": {{"rtype": "РК450", "date_from": "2024-01-01", "date_to": "2024-12-31", "pdf": true}}}}
   «привет» -> {{"intent": "unknown", "params": {{}}}}"""
 
@@ -246,11 +253,27 @@ def _coerce_params(intent: str, params) -> dict:
             elif val:
                 out[key] = val
                 out.setdefault("msk", val[0])
-        elif key in ("protokol_id", "measure_id"):
+        elif key == "protokol_id":
             try:
                 out[key] = int(float(str(val).replace(",", ".")))
             except (TypeError, ValueError):
                 continue
+        elif key == "measure_id":
+            # замер: int (Measure_ID) или строка-дата (замеры без ID
+            # различаются датой; может прийти «2024-11-14» или с временем)
+            if isinstance(val, str) and re.match(
+                    r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$",
+                    val.strip()):
+                out[key] = val.strip()
+            else:
+                try:
+                    out[key] = int(float(str(val).replace(",", ".")))
+                except (TypeError, ValueError):
+                    continue
+        elif key == "mode":
+            mv = str(val).strip().lower()
+            if mv in ("combined", "split"):
+                out[key] = mv
         elif key == "fields":
             fl = _split_fields(val)
             if fl:
