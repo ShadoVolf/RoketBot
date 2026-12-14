@@ -28,6 +28,7 @@ from typing import Any, Optional
 import sqlweb_client
 from sqlweb_client import SqlWebClient, SqlWebError
 import pdf_render
+import sqlweb_llm
 from chat_parser import mask_password  # noqa: F401 — реэкспорт для тестов
 from config import SETTINGS
 
@@ -735,6 +736,97 @@ def _maybe_query_pdf(res: dict, sql: str, conn: dict) -> dict:
     return {"file": path, "msg": msg}
 
 
+# ------------------------------------------------------- LLM пишет SQL
+def _llm_gen_enabled() -> bool:
+    """LLM-генерация SQL включена (LLM_ENABLED и SQLWEB_LLM_SQL)."""
+    return bool(SETTINGS.llm_enabled and SETTINGS.sqlweb_llm_sql)
+
+
+def _schema_context(conn_id: int, tables: list[dict], phrase: str,
+                    database: str) -> str:
+    """Схема для LLM: имена таблиц + колонки упомянутых во фразе.
+
+    Данные в запрос к LLM не уходят — только имена таблиц, колонки и ключи.
+    Число таблиц ограничено SQLWEB_LLM_MAX_TABLES, число структур —
+    SQLWEB_LLM_SCHEMA_LIMIT (каждая структура — отдельный запрос к серверу).
+    """
+    names = [str(t.get("name") or "") for t in tables]
+    names = [n for n in names if n]
+    shown = names[:max(1, SETTINGS.sqlweb_llm_max_tables or 40)]
+    low = phrase.lower()
+    mentioned = [n for n in names if n.lower() in low]
+    struct_names = mentioned[:max(1, SETTINGS.sqlweb_llm_schema_limit or 3)]
+    lines = []
+    for n in shown:
+        line = f"- {n}"
+        if n in struct_names:
+            try:
+                info = client().structure(conn_id, n, database=database)
+            except SqlWebError:
+                info = {}
+            cols = ", ".join(
+                " ".join(str(x) for x in (c.get("name"),
+                                           c.get("data_type") or "")).strip()
+                for c in (info.get("columns") or [])[:40])
+            if cols:
+                line += f" (колонки: {cols})"
+            pk = [str(x) for x in (info.get("primary_key") or [])]
+            if pk:
+                line += f" [PK: {', '.join(pk)}]"
+        lines.append(line)
+    if len(names) > len(shown):
+        lines.append(f"- … всего таблиц {len(names)}, показаны первые "
+                     f"{len(shown)}")
+    return "\n".join(lines) if lines else "(таблиц не найдено)"
+
+
+def op_ai_sql(user_id: int, num: Optional[int], phrase: str,
+              database: str = "") -> dict:
+    """`sql ai <фраза>`: LLM пишет SQL по описанию, бот выполняет его.
+
+    SELECT выполняется сразу (большие выборки — с PDF, как у `sql запрос`),
+    изменяющие операторы — через обычный диалог подтверждения «да»/«отмена».
+    Сгенерированный SQL всегда показывается в чате.
+    """
+    sess = require_session(user_id)
+    if not _llm_gen_enabled():
+        return {"ok": False, "msg": "Генерация SQL через LLM выключена "
+                "(SQLWEB_LLM_SQL=false)."}
+    phrase = (phrase or "").strip()
+    if not phrase:
+        return {"ok": False, "msg": "Опишите запрос: `sql ai <что выбрать>` — "
+                "например `sql ai 10 последних строк psidata по id`."}
+    conn, err = resolve_connection(sess, num)
+    if err:
+        return {"ok": False, "msg": err}
+    conn_id = int(conn["id"])
+    try:
+        tables = client().tables(conn_id, database=database)
+    except SqlWebError as e:
+        return {"ok": False, "msg": f"[ERR] {e}"}
+    sess["conn_id"] = conn_id
+    schema = _schema_context(conn_id, tables, phrase, database)
+    gen = sqlweb_llm.generate_sql(phrase, conn, schema)
+    if not gen.get("ok"):
+        return {"ok": False, "msg": gen.get("msg")
+                or "LLM не смогла составить SQL."}
+    sql = str(gen["sql"])
+    notes = str(gen.get("notes") or "").strip()
+    head = (f"SQL по фразе «{phrase[:200]}»:\n```sql\n{sql}\n```"
+            + (f"\nЗаметка: {notes}" if notes else ""))
+    # выполнение через обычный конвейер: SELECT сразу, изменения — confirm
+    res = op_query(user_id, num, sql, database=database)
+    if res.get("confirm"):
+        res["confirm"]["preview"] = (
+            f"SQL сгенерирован LLM по фразе «{phrase[:200]}»."
+            + (f"\nЗаметка: {notes}" if notes else "")
+            + "\n\n" + str(res["confirm"].get("preview") or ""))
+        return res
+    res["msg"] = head + "\n\n" + str(res.get("msg") or "")
+    res["ai_sql"] = sql
+    return res
+
+
 def op_script(user_id: int, num: Optional[int], sql: str, database: str = "",
               confirmed: bool = False) -> dict:
     sess = require_session(user_id)
@@ -1006,9 +1098,19 @@ SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-we
   • `sql запрос [N] <SQL>` — один оператор (SELECT, UPDATE, ...)
   • `sql скрипт [N] <SQL; SQL; ...>` — пакет операторов
 
+*LLM-помощники (каждый отключается в .env)*
+  • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его;
+    SELECT сразу, изменяющие операторы — после подтверждения
+    (выключатель SQLWEB_LLM_SQL)
+  • обычные фразы вошедшего администратора («покажи таблицы»,
+    «структура psidata») бот переводит в команды режима
+    (выключатель SQLWEB_LLM_ENABLED)
+
 Значения: текст в кавычках или без, NULL, true/false, числа.
 Изменяющие SQL-операторы (UPDATE/DELETE без WHERE и т.п.) бот выполняет
-только после подтверждения. Пароль в чате нигде не сохраняется и не пишется
+только после подтверждения. Результат SELECT от SQLWEB_PDF_ROWS_MIN строк
+уходит полным PDF-файлом (в чате — превью первых строк; SQLWEB_QUERY_PDF).
+Пароль в чате нигде не сохраняется и не пишется
 в логи — в телеметрию команда попадает в маскированном виде."""
 
 

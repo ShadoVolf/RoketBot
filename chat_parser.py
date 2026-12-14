@@ -683,6 +683,8 @@ _SQLWEB_CMDS = {
     "удалить": "delete", "delete": "delete", "del": "delete",
     "опустошить": "truncate", "очистить": "truncate", "truncate": "truncate",
     "экспорт": "export", "выгрузить": "export", "export": "export",
+    "ai": "nl_sql", "ии": "nl_sql", "llm": "nl_sql", "нл": "nl_sql",
+    "напиши": "nl_sql",
 }
 
 
@@ -751,6 +753,13 @@ def parse_sqlweb(text: str) -> Optional[dict]:
     p: dict = {"cmd": cmd}
 
     if cmd in ("help", "logout", "who", "server", "connections"):
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "nl_sql":
+        # `sql ai <фраза>` — LLM сама пишет SQL по описанию (см.
+        # sqlweb_service.op_ai_sql). Разбирается ДО номера подключения:
+        # фраза может начинаться с числа («10 последних строк …»).
+        p["phrase"] = body.strip()
         return {"intent": "sqlweb", "params": p}
 
     if cmd == "login":
