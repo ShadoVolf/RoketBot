@@ -477,8 +477,11 @@ Rocket.Chat + телеметрия bot_engagement_events (intent, отклик, 
 `{"error": {"code", "message", "details"}}` превращаются в `SqlWebError`
 с текстом, готовым для чата. Таймауты: обычные запросы `SQLWEB_TIMEOUT`
 (30 с), SQL-запросы не короче `QUERY_MIN_TIMEOUT = 180` с, экспорт —
-не короче 120 с. `get_client()` строит клиент из настроек; при пустом
-`SQLWEB_BASE_URL` режим считается выключенным.
+не короче 120 с. `get_client()` строит клиент из настроек; дефолты
+(задание 4): `SQLWEB_BASE_URL=http://D-0215:8000`, учётка
+`admin`/`admin` — начальный администратор, который сервер Sql-web-client
+создаёт сам при первом старте (`bootstrap_admin`); отключается режим
+целиком через `SQLWEB_ENABLED=false`.
 
 ### 7.2. Сервис (`sqlweb_service.py`)
 
@@ -629,7 +632,7 @@ engagement, лог-буфер веб-консоли.
 | `DELETE /api/errors` | сессия | Очистить решённые |
 | `GET /api/settings` | сессия | `.env` с маскированием секретов |
 | `PUT /api/settings` | сессия | Сохранить `.env` (`save_settings`, перезапуск не требуется для новых запусков бота) |
-| `POST /api/settings/test-db` / `test-rc` / `test-llm` | сессия | Проверки подключений |
+| `POST /api/settings/test-db` / `test-rc` / `test-llm` / `test-sqlweb` | сессия | Проверки подключений (SQL-сервер: health + вход + число подключений) |
 | `WS /ws` | сессия | Живые события: логи, статус, телеметрия (подключение без валидной cookie закрывается кодом 1008) |
 
 Без сессии все защищённые `/api/*` отвечают HTTP 401. Ключи, редактируемые
@@ -736,9 +739,9 @@ curl -X POST http://localhost:8085/alert \
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
-| `SQLWEB_ENABLED` | `true` | Включить режим (плюс непустой `SQLWEB_BASE_URL`) |
-| `SQLWEB_BASE_URL` | — | Адрес REST API Sql-web-client (пусто = режим выключен) |
-| `SQLWEB_LOGIN` / `SQLWEB_PASSWORD` | — | Сервисная учётка бота на сервере |
+| `SQLWEB_ENABLED` | `true` | Включить режим | 
+| `SQLWEB_BASE_URL` | `http://D-0215:8000` | Адрес REST API Sql-web-client (дефолт задания: сервер D-0215, стандартный порт 8000) |
+| `SQLWEB_LOGIN` / `SQLWEB_PASSWORD` | `admin` / `admin` | Сервисная учётка бота на сервере (начальный администратор `bootstrap_admin`) |
 | `SQLWEB_ADMIN_PASSWORD` | — | Запасной вход без БД (пусто = вход невозможен) |
 | `SQLWEB_SESSION_HOURS` | `4` | Жизнь сессии SQL-режима, ч |
 | `SQLWEB_DEFAULT_CONNECTION_ID` | `0` | Подключение по умолчанию (0 = авто) |
