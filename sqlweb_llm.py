@@ -42,6 +42,11 @@ _SQL_MAX = 4000
 _MAX_TOKENS_PARSE = 400
 _MAX_TOKENS_SQL = 900
 
+# модель вернула не JSON, но ответ похож на SQL — принимаем его целиком
+_LOOKS_LIKE_SQL_RE = re.compile(
+    r"^\s*(select|with|insert|update|delete|create|alter|drop|truncate|"
+    r"replace|merge|show|desc|describe|explain)\b", re.I)
+
 
 def _nl_enabled() -> bool:
     """LLM-разбор фраз включён (LLM_ENABLED и SQLWEB_LLM_ENABLED)."""
@@ -296,6 +301,11 @@ def generate_sql(phrase: str, conn: dict, schema: str) -> dict:
     data = _extract_json(answer) or {}
     sql = _clean_sql(str(data.get("sql") or ""))
     notes = " ".join(str(data.get("notes") or "").split())
+    if not sql and not data:
+        # модель вернула не JSON, а готовый SQL — берём весь ответ
+        raw = re.sub(r"```(?:sql)?|```", "", answer or "").strip()
+        if _LOOKS_LIKE_SQL_RE.match(raw):
+            sql = _clean_sql(raw)
     if not sql:
         msg = "LLM не смогла составить SQL по этой фразе."
         if notes:

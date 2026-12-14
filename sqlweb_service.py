@@ -755,7 +755,16 @@ def _schema_context(conn_id: int, tables: list[dict], phrase: str,
     shown = names[:max(1, SETTINGS.sqlweb_llm_max_tables or 40)]
     low = phrase.lower()
     mentioned = [n for n in names if n.lower() in low]
-    struct_names = mentioned[:max(1, SETTINGS.sqlweb_llm_schema_limit or 3)]
+    limit = max(1, SETTINGS.sqlweb_llm_schema_limit or 3)
+    struct_names = mentioned[:limit]
+    # во фразе нет точного имени таблицы («покажи пользователей») — отдаём
+    # структуру первых таблиц, чтобы LLM видел колонки
+    if len(struct_names) < limit:
+        for n in names:
+            if len(struct_names) >= limit:
+                break
+            if n not in struct_names:
+                struct_names.append(n)
     lines = []
     for n in shown:
         line = f"- {n}"
