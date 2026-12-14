@@ -19,6 +19,7 @@ import stats_service
 from chat_parser import parse
 from config import SETTINGS
 from rc_client import Incoming, RocketChatClient, RocketChatError
+from spec_resolver import SPEC_MODEL_RE
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
 Команды (работают только в личном чате с ботом; в каналах бот не отвечает):
   • `спецификация РК507-98.415М-220` — таблица норм спецификации
   • `рк507-98.415м-220` — то же, достаточно кода
+  • `спецификация РК411` / `РК411` — по имени или части имени: если подходящих несколько — бот выведет нумерованный список, ответьте номером
   • `спецификация pdf РК507-98.415М-220` — таблица + PDF в чат
   • `список спецификаций [текст]` — какие спецификации есть
   • `температурные интервалы РК507-98.415М-220` — интервалы спецификации
@@ -34,7 +36,7 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `список интервалов [текст]` — какие температурные профили есть
   • `протоколы мск 426-770` — поиск по части номера МСК
   • `протокол ID 42` — реквизиты протокола
-  • если МСК или замеров несколько — бот выведет список, ответьте номером («отмена» — сброс)
+  • если МСК, замеров или спецификаций несколько — бот выведет нумерованный список, ответьте номером («отмена» — сброс)
   • `протокол pdf мск 456 номера JN4450-JN4455` — протокол измерений PDF
   • `протокол pdf мск 456` — по всем номерам МСК (до 40 шт)
   • `протокол pdf ID 42` — PDF сохранённого протокола
@@ -216,6 +218,15 @@ class CommandHandler:
             stat_params = dict(pend.get("params") or {})
             stat_params["measure_id"] = options[idx]
             self._do_stat(room_id, stat_params)
+        elif pend["kind"] == "spec":
+            # выбрали спецификацию из нумерованного списка (часть имени,
+            # например «РК411»): продолжаем исходный запрос с точным именем
+            spec_params = dict(pend.get("params") or {})
+            spec_params["spc"] = options[idx]
+            if pend.get("next") == "intervals":
+                self._do_intervals(room_id, spec_params)
+            else:
+                self._do_spec_show(room_id, spec_params)
         elif pend["kind"] == "stat_measure_msk":
             # выбрали замер для одного МСК из перечня — фиксируем и спрашиваем
             # следующий МСК, либо считаем статистику по всем выбранным
@@ -521,8 +532,13 @@ class CommandHandler:
         self.client.send_long(room_id, spec_service.format_specs_list(res))
 
     def _do_spec_show(self, room_id: str, params: dict) -> None:
-        spec = spec_service.get_spec(params.get("spc") or "")
+        spec = spec_service.get_spec(params.get("spc") or "", auto_pick=False)
         if spec.get("error"):
+            if spec.get("choose") and spec.get("candidates"):
+                # неоднозначный запрос («РК411», часть имени) — нумерованный
+                # выбор спецификации оператором
+                self._ask_spec_choice(room_id, params, spec)
+                return
             self.client.send_long(room_id, self._error_text(spec))
             return
         msg = spec_service.format_spec_message(spec)
@@ -543,14 +559,66 @@ class CommandHandler:
             self._send_file(
                 room_id, path, message=f"Спецификация {spec['spc']} (PDF)")
 
+    def _ask_spec_choice(self, room_id: str, params: dict, res: dict,
+                         next_action: str = "show") -> None:
+        """Нумерованный выбор спецификации при неоднозначном запросе.
+
+        Оператору выводится список «1. | 2. | 3. …»; ответ номером
+        обрабатывается в _consume_pending (kind='spec'), «отмена» — сброс.
+        """
+        candidates = res.get("candidates") or []
+        query = params.get("spc") or ""
+        total = res.get("total") or len(candidates)
+        lines = [f"По запросу «{query}» найдено спецификаций: {total}."
+                 " Укажите номер:"]
+        for i, name in enumerate(candidates, 1):
+            lines.append(f"  {i}. {name}")
+        if res.get("truncated"):
+            lines.append(f"  … показано {len(candidates)} из {total} —"
+                         " уточните запрос (например, добавьте частоту:"
+                         " `РК411-98.415М-220`)")
+        lines.append("_Напишите номер спецификации или «отмена»._")
+        self.client.send_long(room_id, "\n".join(lines))
+        self._pending[room_id] = {
+            "kind": "spec",
+            "options": candidates,
+            "params": params,
+            "next": next_action,
+        }
+        log.info("Спецификации по %r: %d (всего %s) → ожидание выбора",
+                 query, len(candidates), total)
+
     def _do_intervals(self, room_id: str, params: dict) -> None:
         if params.get("spc"):
-            res = interval_service.get_intervals_for_spec(params["spc"])
+            res = interval_service.get_intervals_for_spec(
+                params["spc"], auto_pick=False)
+            if res.get("error") and res.get("choose") and res.get("candidates"):
+                self._ask_spec_choice(room_id, params, res,
+                                      next_action="intervals")
+                return
             self.client.send_long(
                 room_id, interval_service.format_intervals_for_spec(res))
             return
         prof = interval_service.get_profile(params.get("profile") or "")
         if prof.get("error"):
+            # «температурные интервалы РК411» — это имя/часть имени
+            # спецификации, а не профиль: предлагаем выбор спецификации
+            target = (params.get("profile") or "").strip()
+            if target and re.fullmatch(SPEC_MODEL_RE.pattern, target, re.I):
+                res = interval_service.get_intervals_for_spec(
+                    target, auto_pick=False)
+                if res.get("choose") and res.get("candidates"):
+                    p2 = dict(params)
+                    p2["spc"] = target
+                    p2.pop("profile", None)
+                    self._ask_spec_choice(room_id, p2, res,
+                                          next_action="intervals")
+                    return
+                if not res.get("error"):
+                    self.client.send_long(
+                        room_id,
+                        interval_service.format_intervals_for_spec(res))
+                    return
             self.client.send_long(room_id, self._error_text(prof))
             return
         self.client.send_long(
