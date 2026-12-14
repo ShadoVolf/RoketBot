@@ -704,6 +704,86 @@ def stats_pdf(res: dict, out_path: str) -> str:
     return out_path
 
 
+# ---------------------------------------------------------------------------
+# PDF: полный результат SQL-запроса (SQL-режим, большие выборки)
+# ---------------------------------------------------------------------------
+_PDF_CELL_MAX = 400          # обрезка длинных значений в ячейке PDF
+
+
+def _esc(text: str) -> str:
+    """Экранирование HTML-разметки Paragraph (&, <, >)."""
+    return (str(text).replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _pdf_cell(v) -> str:
+    """Значение ячейки PDF: строка с обрезкой слишком длинных значений."""
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return f"{v:g}"
+    s = str(v).replace("\r", " ").replace("\n", " ")
+    if len(s) > _PDF_CELL_MAX:
+        s = s[:_PDF_CELL_MAX - 1] + "…"
+    return s
+
+
+def query_pdf(res: dict, sql: str, conn_label: str, out_path: str) -> str:
+    """PDF с полным результатом SELECT (`sql запрос` / `sql ai`).
+
+    Ландшафт A4: реквизиты (SQL, подключение, строки, длительность) и таблица
+    со всеми строками и колонками (заголовок повторяется на каждой странице).
+    Все значения приходят из БД и попадают в PDF экранированными.
+    """
+    reg, bold = _register_fonts()
+    doc = SimpleDocTemplate(
+        out_path, pagesize=landscape(A4),
+        leftMargin=10 * mm, rightMargin=10 * mm,
+        topMargin=10 * mm, bottomMargin=12 * mm,
+        title="Результат SQL-запроса")
+    title, head, cell, cell_b = _styles()
+
+    info = [
+        ("Подключение", conn_label or "—"),
+        ("SQL", " ".join(str(sql or "").split())[:1200] or "—"),
+        ("Строк", str(res.get("row_count")
+                      or len(res.get("rows") or []))),
+        ("Выполнено", f"{res.get('duration_ms') or 0} мс, "
+                      f"{time.strftime('%d.%m.%Y %H:%M:%S')}"),
+    ]
+    if res.get("warning"):
+        info.append(("Внимание", str(res["warning"])))
+    story = _header_block(head, "Результат SQL-запроса", info)
+
+    cols = [str(c) for c in (res.get("columns") or [])]
+    rows = res.get("rows") or []
+    if rows and not cols:
+        # колонки не пришли от сервера — нумеруем сами
+        cols = [f"col{i + 1}" for i in range(len(rows[0]))]
+    if cols:
+        n = len(cols)
+        fs = 8 if n <= 10 else (7 if n <= 16 else 6)
+        cell_s = ParagraphStyle("QCell", parent=cell,
+                                fontSize=fs, leading=fs + 1.5)
+        cell_b_s = ParagraphStyle("QCellB", parent=cell_b,
+                                  fontSize=fs, leading=fs + 1.5)
+        col_w = max(doc.width / n, 12 * mm)
+        data = [[Paragraph(f"<b>{_esc(c)}</b>", cell_b_s) for c in cols]]
+        for row in rows:
+            vals = list(row) + [""] * (n - len(row)) if len(row) < n else list(row)
+            data.append([Paragraph(_esc(_pdf_cell(v)), cell_s) for v in vals])
+        t = Table(data, repeatRows=1, colWidths=[col_w] * n)
+        t.setStyle(_table_style(len(data)))
+        story += [t, Spacer(1, 4 * mm)]
+    else:
+        story.append(Paragraph("Запрос не вернул строк.", cell))
+    story += [Spacer(1, 2 * mm), _footer_note(cell)]
+    doc.build(story)
+    return out_path
+
+
 def make_filename(prefix: str, key: str) -> str:
     """reports/<prefix>_<key>_<YYYYmmdd_HHMMSS>.pdf"""
     safe = "".join(c for c in key if c.isalnum() or c in "-._")[:60] or "x"

@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 import sqlweb_client
 from sqlweb_client import SqlWebClient, SqlWebError
+import pdf_render
 from chat_parser import mask_password  # noqa: F401 — реэкспорт для тестов
 from config import SETTINGS
 
@@ -690,7 +691,48 @@ def op_query(user_id: int, num: Optional[int], sql: str, database: str = "",
     except SqlWebError as e:
         return {"ok": False, "msg": f"[ERR] {e}"}
     sess["conn_id"] = conn.get("id")
-    return {"ok": True, "msg": format_query_result(res, sql)}
+    out = {"ok": True, "msg": format_query_result(res, sql)}
+    out.update(_maybe_query_pdf(res, sql, conn))
+    return out
+
+
+# ------------------------------------------------ большой SELECT -> PDF
+def _pdf_enabled() -> bool:
+    """PDF-выгрузка больших выборок включена (SQLWEB_QUERY_PDF)."""
+    return bool(SETTINGS.sqlweb_query_pdf)
+
+
+def _pdf_rows_min() -> int:
+    """Порог строк результата, начиная с которого результат уходит в PDF."""
+    return max(1, SETTINGS.sqlweb_pdf_rows_min or 50)
+
+
+def _maybe_query_pdf(res: dict, sql: str, conn: dict) -> dict:
+    """Большой SELECT -> полный результат PDF-файлом (превью — в чате).
+
+    Возвращает {'file': путь, 'msg': текст} или {} — тогда в чат уходит
+    обычное сообщение целиком.
+    """
+    if res.get("kind") != "select" or not _pdf_enabled():
+        return {}
+    rows = int(res.get("row_count") or len(res.get("rows") or []))
+    if rows < _pdf_rows_min():
+        return {}
+    limit = max(1, SETTINGS.sqlweb_max_rows_in_chat or 25)
+    path = pdf_render.make_filename(
+        "sql_query", re.sub(r"\s+", "_", sql.strip())[:40])
+    try:
+        pdf_render.query_pdf(res, sql, _conn_label(conn), path)
+    except Exception:                                 # noqa: BLE001
+        log.exception("SQL-режим: PDF результата не собран")
+        return {}
+    preview = dict(res)
+    if len(preview.get("rows") or []) > limit:
+        preview["rows"] = preview["rows"][:limit]
+    msg = format_query_result(preview, sql)
+    msg += (f"\nПолный результат ({rows} строк) отправлен PDF-файлом "
+            f"(в чате — первые {min(limit, rows)}).")
+    return {"file": path, "msg": msg}
 
 
 def op_script(user_id: int, num: Optional[int], sql: str, database: str = "",
