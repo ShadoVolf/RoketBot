@@ -170,6 +170,33 @@ class Settings:
     # Ширина ячейки таблицы в чате (символы; значение обрезается)
     sqlweb_cell_limit: int = _get_int("SQLWEB_CELL_LIMIT", 24)
 
+    # --- Sql-web-client: LLM-помощники (каждая функция отключается отдельно) --
+    # 1) LLM-разбор естественных фраз вошедшего администратора: бот переводит
+    #    фразу («покажи таблицы базы resonator») в команду режима «sql …».
+    #    Работает только при активной сессии SQL-режима, когда детерминированный
+    #    парсер не распознал сообщение. Требует LLM_ENABLED=true.
+    #    Выключить: SQLWEB_LLM_ENABLED=false
+    sqlweb_llm_enabled: bool = _get("SQLWEB_LLM_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    # 2) LLM сама пишет SQL по описанию: команда `sql ai <фраза>`. SELECT
+    #    выполняется сразу, изменяющие операторы — как обычно, после
+    #    подтверждения «да». Выключить: SQLWEB_LLM_SQL=false
+    sqlweb_llm_sql: bool = _get("SQLWEB_LLM_SQL", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Сколько имен таблиц отдавать LLM в контекст схемы (защита от больших БД)
+    sqlweb_llm_max_tables: int = _get_int("SQLWEB_LLM_MAX_TABLES", 40)
+    # Для скольких упомянутых во фразе таблиц запрашивать колонки/PK
+    sqlweb_llm_schema_limit: int = _get_int("SQLWEB_LLM_SCHEMA_LIMIT", 3)
+
+    # --- Sql-web-client: большие выборки SELECT -> PDF ------------------------
+    # Когда результат запроса не меньше SQLWEB_PDF_ROWS_MIN строк, полный
+    # результат уходит в чат PDF-файлом (в чате остаётся превью первых строк).
+    # Выключить: SQLWEB_QUERY_PDF=false
+    sqlweb_query_pdf: bool = _get("SQLWEB_QUERY_PDF", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Порог строк результата, начиная с которого результат уходит в PDF
+    sqlweb_pdf_rows_min: int = _get_int("SQLWEB_PDF_ROWS_MIN", 50)
+
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат
     # к папке reports рядом с main.py / .exe, а не к cwd процесса.

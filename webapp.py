@@ -90,6 +90,8 @@ SETTING_KEYS = (
     "SQLWEB_DEFAULT_CONNECTION_ID", "SQLWEB_TIMEOUT", "SQLWEB_PAGE_SIZE",
     "SQLWEB_MAX_ROWS_IN_CHAT", "SQLWEB_CELL_LIMIT",
     "SQLWEB_VERIFY_SSL", "SQLWEB_CA_BUNDLE",
+    "SQLWEB_LLM_ENABLED", "SQLWEB_LLM_SQL", "SQLWEB_LLM_MAX_TABLES",
+    "SQLWEB_LLM_SCHEMA_LIMIT", "SQLWEB_QUERY_PDF", "SQLWEB_PDF_ROWS_MIN",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -152,6 +154,12 @@ ENV_DEFAULTS: dict[str, str] = {
     "SQLWEB_CELL_LIMIT": "24",
     "SQLWEB_VERIFY_SSL": "true",
     "SQLWEB_CA_BUNDLE": "",
+    "SQLWEB_LLM_ENABLED": "true",
+    "SQLWEB_LLM_SQL": "true",
+    "SQLWEB_LLM_MAX_TABLES": "40",
+    "SQLWEB_LLM_SCHEMA_LIMIT": "3",
+    "SQLWEB_QUERY_PDF": "true",
+    "SQLWEB_PDF_ROWS_MIN": "50",
 }
 
 # Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
