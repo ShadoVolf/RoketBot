@@ -140,6 +140,36 @@ class Settings:
     llm_temperature: float = _get_float("LLM_TEMPERATURE", 0.2)
     llm_max_tokens: int = _get_int("LLM_MAX_TOKENS", 512)
 
+    # --- Sql-web-client: управление сервером БД из чата ----------------------
+    # REST API сервера Sql-web-client (ветка feat/table-designer). Бот входит
+    # сервисной учёткой (SQLWEB_LOGIN/SQLWEB_PASSWORD) и держит пару JWT
+    # (access+refresh) с автоматическим обновлением.
+    # Пустой SQLWEB_BASE_URL = режим выключен (команды «sql …» дают подсказку).
+    sqlweb_enabled: bool = _get("SQLWEB_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    sqlweb_base_url: str = _get("SQLWEB_BASE_URL")
+    sqlweb_login: str = _get("SQLWEB_LOGIN")
+    sqlweb_password: str = _get("SQLWEB_PASSWORD")
+    # Запасной пароль входа в режим SQL в чате, когда таблица пользователей
+    # MySQL недоступна (аналог WEB_UI_PASSWORD веб-консоли). Логин при этом
+    # не проверяется, роль считается «Администратор (локальный доступ)».
+    sqlweb_admin_password: str = _get("SQLWEB_ADMIN_PASSWORD")
+    # Сколько часов живёт сессия входа в режим SQL в чате
+    sqlweb_session_hours: float = _get_float("SQLWEB_SESSION_HOURS", 4.0)
+    # Подключение Sql-web-client по умолчанию (ID из «sql подключения»;
+    # 0 = бот сам предложит список, когда подключений несколько)
+    sqlweb_default_connection: int = _get_int("SQLWEB_DEFAULT_CONNECTION_ID", 0)
+    # Таймауты и SSL (HTTP-запросы к Sql-web-client)
+    sqlweb_timeout: float = _get_float("SQLWEB_TIMEOUT", 30.0)
+    sqlweb_verify_ssl: bool = _get("SQLWEB_VERIFY_SSL", "true").lower() not in (
+        "0", "false", "no", "off")
+    sqlweb_ca_bundle: str = _get("SQLWEB_CA_BUNDLE")
+    # Постраничный просмотр таблиц и лимиты вывода в чат
+    sqlweb_page_size: int = _get_int("SQLWEB_PAGE_SIZE", 10)
+    sqlweb_max_rows_in_chat: int = _get_int("SQLWEB_MAX_ROWS_IN_CHAT", 25)
+    # Ширина ячейки таблицы в чате (символы; значение обрезается)
+    sqlweb_cell_limit: int = _get_int("SQLWEB_CELL_LIMIT", 24)
+
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат
     # к папке reports рядом с main.py / .exe, а не к cwd процесса.
