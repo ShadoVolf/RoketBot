@@ -15,7 +15,7 @@ from typing import Optional
 
 import db
 from config import SETTINGS
-from spec_resolver import resolve_spec_name
+from spec_resolver import _MAX_CANDIDATES_CHOICE, _keys, resolve_spec_name
 
 log = logging.getLogger(__name__)
 
@@ -161,21 +161,71 @@ def list_specs(search: str = "", limit: int = 100) -> dict:
     }
 
 
-def get_spec(name: str) -> dict:
-    """Спецификация + нормы по имени/коду. {'error': ...} при неудаче."""
+def _candidates_by_type(query: str) -> list[str]:
+    """Имена спецификаций, у которых тип (NameR) похож на запрос.
+
+    Дополняет список выбора: имя спецификации может не содержать
+    запрошенную модель, но быть спецификацией именно этого типа.
+    """
+    try:
+        entries = load_spec_types()
+    except Exception:                              # noqa: BLE001
+        return []
+    keys = _keys(query)
+    if not keys:
+        return []
+    out: list[str] = []
+    for e in entries:
+        tk = _keys(e.get("type") or "")
+        if not tk:
+            continue
+        if (tk & keys) or any(k and (k in item or item in k)
+                              for k in keys for item in tk):
+            if e["name"] not in out:
+                out.append(e["name"])
+    return out
+
+
+def get_spec(name: str, auto_pick: bool = True) -> dict:
+    """Спецификация + нормы по имени/коду. {'error': ...} при неудаче.
+
+    auto_pick=True (по умолчанию) — прежнее поведение: единственный
+    «ближайший» вариант при частичном совпадении выбирается автоматически
+    (неинтерактивные вызовы: ТЧХ и т.п.).
+    auto_pick=False — интерактивный режим чата: при неоднозначном поиске
+    (часть имени вроде «РК411», несколько похожих спецификаций) возвращается
+    список кандидатов с флагом 'choose': бот показывает оператору
+    нумерованный выбор «1. | 2. | 3. …» и принимает ответ номером.
+    """
     try:
         names = load_spec_names()
     except Exception as e:
         return db.db_error(e)
 
-    resolved = resolve_spec_name(name, names)
+    resolved = resolve_spec_name(name, names, auto_pick=auto_pick)
     spc = resolved.get("spc")
     if not spc:
-        return {
+        candidates = list(resolved.get("candidates") or [])
+        truncated = bool(resolved.get("truncated"))
+        if not auto_pick:
+            # дополняем кандидатами по типу (NameR)
+            for extra in _candidates_by_type(name):
+                if extra not in candidates:
+                    candidates.append(extra)
+                    if len(candidates) > _MAX_CANDIDATES_CHOICE:
+                        candidates = candidates[:_MAX_CANDIDATES_CHOICE]
+                        truncated = True
+                        break
+        res = {
             "error": resolved.get("error") or f"Спецификация {name!r} не найдена",
-            "candidates": resolved.get("candidates") or [],
+            "candidates": candidates,
             "hint": resolved.get("hint"),
         }
+        if candidates and not auto_pick:
+            res["choose"] = True
+            res["total"] = resolved.get("total") or len(candidates)
+            res["truncated"] = truncated
+        return res
     try:
         # Spc в psidata/протоколах может храниться и как Name, и как Text
         rows = db.fetchall(

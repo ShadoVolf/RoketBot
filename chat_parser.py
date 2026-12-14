@@ -2,6 +2,9 @@
 
 Поддерживаемые формулировки:
   * «спецификация РК507-98.415М-220» / просто код спецификации сообщением
+  * «спецификация РК411» / «РК411» — имя или часть имени без частоты:
+    одна подходящая — сразу таблица, несколько — нумерованный выбор
+    спецификации (ответьте номером, «отмена» — сброс)
   * «спецификация pdf РК507-98.415М-220»      — то же + PDF в чат
   * «список спецификаций [текст]»
   * «температурные интервалы РК507-98.415М-220» — интервалы спецификации
@@ -458,6 +461,12 @@ def _bare_spec_query(t: str) -> str:
     return s.strip(" \t:;,…")
 
 
+def _strip_pdf_words(s: str) -> str:
+    """Убрать ключевые слова PDF/печати из остатка запроса спецификации
+    («спецификация пдф РК411» -> «РК411»); знаки в середине кода не трогаем."""
+    return _PDF_KW_RE.sub(" ", s or "").strip(" \t:№#«»\"'.,;!?…")
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
@@ -539,7 +548,9 @@ def parse(text: str) -> Optional[dict]:
     # --- спецификации ---------------------------------------------------
     if re.search(rf"{_SPEC_WORD}", low):
         if _SEARCH_SPEC_RE.search(t) or _SPEC_LIST_RE.search(t):
-            m = re.search(rf"{_SPEC_WORD}\w*\s*[:№]?\s*(.+)", t, re.I)
+            # после слова «спецификация(и)» обязателен пробел/двоеточие —
+            # иначе «список спецификаций» ловил в поиск хвост слова («й»)
+            m = re.search(rf"{_SPEC_WORD}\w*[\s:№]+\s*(.+)", t, re.I)
             rest = (m.group(1) or "").strip() if m else ""
             if rest and re.fullmatch(_BARE_CODE_PAT, rest, re.I):
                 # «список спецификаций РК546Н-100М» — это запрос конкретной
@@ -554,6 +565,16 @@ def parse(text: str) -> Optional[dict]:
         if code_val:
             return {"intent": "spec_show", "params": {
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+        # «спецификация РК411» / «спецификация пдф РК411» — имя или часть
+        # имени без частоты (модель). После слова обязателен пробел/двоеточие,
+        # чтобы «спецификация» в конце строки не давала мусорный остаток.
+        # Неоднозначность разбирает сервис: при нескольких совпадениях бот
+        # покажет нумерованный выбор.
+        m = re.search(rf"{_SPEC_WORD}\w*[\s:№]+\s*(.+)", t, re.I)
+        rest = _strip_pdf_words((m.group(1) or "") if m else "")
+        if rest:
+            return {"intent": "spec_show", "params": {
+                "spc": rest, "pdf": bool(_PDF_KW_RE.search(low))}}
         return {"intent": "spec_list", "params": {"search": ""}}
 
     if code_val and re.fullmatch(_BARE_CODE_PAT, t.strip(), re.I):
@@ -565,9 +586,11 @@ def parse(text: str) -> Optional[dict]:
             return {"intent": "spec_show", "params": {
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
 
-    # модель без частоты («РК450», «РК546Н») — список спецификаций типа
+    # модель без частоты («РК450», «РК411», «РК546Н») — это часть имени
+    # спецификации: одна подходящая — сразу таблица, несколько —
+    # нумерованный выбор спецификации (спросит сервис спецификаций)
     if re.fullmatch(SPEC_MODEL_RE.pattern, t.strip(), re.I):
-        return {"intent": "spec_list", "params": {"search": t.strip()}}
+        return {"intent": "spec_show", "params": {"spc": t.strip()}}
 
     # --- протоколы --------------------------------------------------------
     if _PROTOCOL_KW_RE.search(low):
