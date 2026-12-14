@@ -150,13 +150,19 @@ def spec_pdf(spec: dict, out_path: str) -> str:
         topMargin=12 * mm, bottomMargin=14 * mm,
         title=f"Спецификация {spec['spc']}")
 
-    story = _header_block(
-        head, f"Спецификация {spec['spc']}", [
-            ("Описание", spec.get("text") or ""),
-            ("Тип", spec.get("type") or ""),
-            ("Номинал", spec.get("nominal") or ""),
-            ("Температурный профиль", spec.get("profile") or ""),
-        ])
+    info = [
+        ("Описание", spec.get("text") or ""),
+        ("Тип", spec.get("type") or ""),
+        ("Номинал", spec.get("nominal") or ""),
+        ("Температурный профиль", spec.get("profile") or ""),
+    ]
+    # тип измерения (LoadType) и нагрузочная ёмкость Cl (Loadvalue), пФ
+    if spec.get("load_type_label"):
+        info.append(("Тип измерения", spec["load_type_label"]))
+    cl = spec.get("cl_value")
+    if cl is not None and cl > 0:
+        info.append(("Нагрузочная ёмкость, пФ", _fmt(cl, None)))
+    story = _header_block(head, f"Спецификация {spec['spc']}", info)
 
     data = [[Paragraph("<b>Параметр</b>", cell_b),
              Paragraph("<b>Описание</b>", cell_b),
@@ -171,7 +177,52 @@ def spec_pdf(spec: dict, out_path: str) -> str:
         ])
     t = Table(data, colWidths=[32 * mm, 80 * mm, 32 * mm, 24 * mm], repeatRows=1)
     t.setStyle(_table_style(len(data)))
-    story += [t, Spacer(1, 6 * mm), _footer_note(cell)]
+    story += [t]
+
+    # нормы нежелательных резонансов — если они есть в строке спецификации
+    spur = spec.get("spur_norms") or []
+    if spur:
+        data = [[Paragraph(f"<b>{h}</b>", cell_b) for h in (
+            "Полоса", "Частота, кГц — мин", "Частота, кГц — макс",
+            "Ослабление, дБ — мин", "Ослабление, дБ — макс",
+            "T начала, °C", "T конца, °C", "Ед. уровня")]]
+        for b in spur:
+            data.append([
+                Paragraph(str(b.get("band") or ""), cell),
+                Paragraph(_fmt(b.get("freq_min"), 2), cell),
+                Paragraph(_fmt(b.get("freq_max"), 2), cell),
+                Paragraph(_fmt(b.get("sup_min"), 1), cell),
+                Paragraph(_fmt(b.get("sup_max"), 1), cell),
+                Paragraph(_fmt(b.get("t_begin"), None), cell),
+                Paragraph(_fmt(b.get("t_end"), None), cell),
+                Paragraph(str(b.get("amp_unit") or ""), cell),
+            ])
+        t = Table(data, repeatRows=1,
+                  colWidths=[20 * mm, 25 * mm, 25 * mm, 29 * mm, 29 * mm,
+                             21 * mm, 21 * mm, 16 * mm])
+        t.setStyle(_table_style(len(data)))
+        story += [Spacer(1, 6 * mm), Paragraph("Нежелательные резонансы", head),
+                  Spacer(1, 2 * mm), t]
+
+    # нормы фазовых шумов — если они есть в строке спецификации
+    phase = spec.get("phase_noise") or []
+    if phase:
+        data = [[Paragraph(f"<b>{h}</b>", cell_b) for h in
+                 ("Норма", "Отстройка, Гц", "Min", "Max")]]
+        for g in phase:
+            data.append([
+                Paragraph(str(g.get("n") or ""), cell),
+                Paragraph(_fmt(g.get("offset"), None), cell),
+                Paragraph(_fmt(g.get("min"), None), cell),
+                Paragraph(_fmt(g.get("max"), None), cell),
+            ])
+        t = Table(data, repeatRows=1,
+                  colWidths=[40 * mm, 60 * mm, 43 * mm, 43 * mm])
+        t.setStyle(_table_style(len(data)))
+        story += [Spacer(1, 6 * mm), Paragraph("Фазовые шумы", head),
+                  Spacer(1, 2 * mm), t]
+
+    story += [Spacer(1, 6 * mm), _footer_note(cell)]
 
     doc.build(story)
     return out_path
