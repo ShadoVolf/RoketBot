@@ -111,6 +111,10 @@ def mode_enabled() -> bool:
 
 # ================================================================= клиент
 _client: Optional[SqlWebClient] = None
+# кэш ответа GET /api/queries/limits (default_limit/max_rows/...) —
+# обновляется не чаще раза в 5 минут, при ошибке сервера — пустой dict
+_limits_cache: tuple[float, dict] = (0.0, {})
+_LIMITS_TTL_SEC = 300.0
 
 
 def client() -> SqlWebClient:
@@ -125,6 +129,39 @@ def drop_client() -> None:
     """Сбросить клиент (после изменения настроек .env в веб-консоли)."""
     global _client
     _client = None
+
+
+def server_limits() -> dict:
+    """Лимиты SQL-режима сервера (GET /api/queries/limits) с кэшем.
+
+    Согласованность: сервер ОТКЛОНЯЕТ limit вне 1..max_rows (HTTP 400,
+    max_rows_exceeded), поэтому максимум берётся именно из его ответа.
+    """
+    global _limits_cache
+    ts, cached = _limits_cache
+    if cached and time.time() - ts < _LIMITS_TTL_SEC:
+        return cached
+    try:
+        limits = client().query_limits() or {}
+    except SqlWebError:
+        limits = {}
+    if limits:
+        _limits_cache = (time.time(), limits)
+    return limits
+
+
+def _server_max_rows() -> int:
+    """Максимум строк SELECT на сервере (0 — неизвестен, лимит не передаём)."""
+    try:
+        return int(server_limits().get("max_rows") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def reset_limits_cache() -> None:
+    """Сбросить кэш лимитов (после смены настроек/сервера в веб-консоли)."""
+    global _limits_cache
+    _limits_cache = (0.0, {})
 
 
 # ========================================================= вход/выход режима
@@ -481,11 +518,7 @@ def format_server_status(health: dict, me: dict) -> str:
     if me:
         lines.append(f"  бот как пользователь: {me.get('login')} "
                      f"(роль {me.get('role')})")
-    limits = {}
-    try:
-        limits = client().query_limits() or {}
-    except SqlWebError:
-        pass
+    limits = server_limits()
     if limits:
         lines.append(f"  лимиты SQL: строк до {limits.get('max_rows')}, "
                      f"таймаут до {limits.get('max_timeout_ms')} мс")
@@ -686,9 +719,20 @@ def op_query(user_id: int, num: Optional[int], sql: str, database: str = "",
             "preview": (f"SQL изменяет данные:\n```\n{sql.strip()[:800]}"
                         f"\n```\nПодключение {_conn_label(conn)}.")}
     }
+    # Согласованность лимитов: без limit сервер вернёт лишь default_limit
+    # (обычно 500 строк), и полный результат в PDF не попадёт. Для читающих
+    # SELECT при включённом PDF запрашиваем максимум сервера (max_rows из
+    # /api/queries/limits); limit вне 1..max_rows сервер отклонил бы (HTTP 400).
+    query_kwargs: dict[str, Any] = {
+        "database": database,
+        "confirm_no_where": bool(confirmed),
+    }
+    if not _write_sql(sql) and _pdf_enabled():
+        max_rows = _server_max_rows()
+        if max_rows:
+            query_kwargs["limit"] = max_rows
     try:
-        res = client().query(int(conn["id"]), sql, database=database,
-                             confirm_no_where=bool(confirmed))
+        res = client().query(int(conn["id"]), sql, **query_kwargs)
     except SqlWebError as e:
         return {"ok": False, "msg": f"[ERR] {e}"}
     sess["conn_id"] = conn.get("id")

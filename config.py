@@ -144,12 +144,16 @@ class Settings:
     # REST API сервера Sql-web-client (ветка feat/table-designer). Бот входит
     # сервисной учёткой (SQLWEB_LOGIN/SQLWEB_PASSWORD) и держит пару JWT
     # (access+refresh) с автоматическим обновлением.
-    # Пустой SQLWEB_BASE_URL = режим выключен (команды «sql …» дают подсказку).
+    # Дефолты (задание 4): сервер D-0215:8000, учётка admin/admin — это
+    # начальный администратор, который сервер Sql-web-client создаёт сам при
+    # первом старте (bootstrap_admin: admin_initial_password = "admin").
+    # Пустое значение в .env НЕ выключает дефолт (режим работает с D-0215);
+    # отключить режим целиком: SQLWEB_ENABLED=false.
     sqlweb_enabled: bool = _get("SQLWEB_ENABLED", "true").lower() not in (
         "0", "false", "no", "off")
-    sqlweb_base_url: str = _get("SQLWEB_BASE_URL")
-    sqlweb_login: str = _get("SQLWEB_LOGIN")
-    sqlweb_password: str = _get("SQLWEB_PASSWORD")
+    sqlweb_base_url: str = _get("SQLWEB_BASE_URL") or "http://D-0215:8000"
+    sqlweb_login: str = _get("SQLWEB_LOGIN") or "admin"
+    sqlweb_password: str = _get("SQLWEB_PASSWORD") or "admin"
     # Запасной пароль входа в режим SQL в чате, когда таблица пользователей
     # MySQL недоступна (аналог WEB_UI_PASSWORD веб-консоли). Логин при этом
     # не проверяется, роль считается «Администратор (локальный доступ)».

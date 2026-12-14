@@ -238,11 +238,16 @@ class SqlWebClient:
              page: int = 1, page_size: Optional[int] = None,
              search: str = "", sort: Optional[list[dict]] = None,
              filters: Optional[list[dict]] = None) -> dict:
-        """Страница данных таблицы (POST .../rows, TableReadRequest)."""
+        """Страница данных таблицы (POST .../rows, TableReadRequest).
+
+        page_size ограничивается 1..500: у TableReadRequest сервера стоит
+        le=500, большее значение даёт HTTP 422.
+        """
         body: dict[str, Any] = {
             "table": table,
             "page": max(1, int(page or 1)),
-            "page_size": int(page_size or SETTINGS.sqlweb_page_size or 10),
+            "page_size": min(max(1, int(page_size or SETTINGS.sqlweb_page_size
+                                       or 10)), 500),
             "search": search or "",
             "sort": sort or [],
             "filters": filters or [],
