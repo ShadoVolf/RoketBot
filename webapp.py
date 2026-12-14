@@ -65,6 +65,8 @@ SECRET_KEYS = (
     "LLM_API_KEY",
     "ALERT_HTTP_TOKEN",
     "WEB_UI_PASSWORD",
+    "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD",
 )
 
 SETTING_KEYS = (
@@ -82,6 +84,12 @@ SETTING_KEYS = (
     "DB_AUTH_USERS_TABLE", "DB_AUTH_ROLES_TABLE", "DB_AUTH_ROLES_DATA_TABLE",
     "DB_AUTH_ADMIN_ROLE", "DB_AUTH_BOT_FEATURE",
     "DB_AUTH_COL_LOGIN", "DB_AUTH_COL_PASSWORD", "DB_AUTH_COL_ROLE",
+    # режим SQL-сервера Sql-web-client (sqlweb_*.py)
+    "SQLWEB_ENABLED", "SQLWEB_BASE_URL", "SQLWEB_LOGIN", "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD", "SQLWEB_SESSION_HOURS",
+    "SQLWEB_DEFAULT_CONNECTION_ID", "SQLWEB_TIMEOUT", "SQLWEB_PAGE_SIZE",
+    "SQLWEB_MAX_ROWS_IN_CHAT", "SQLWEB_CELL_LIMIT",
+    "SQLWEB_VERIFY_SSL", "SQLWEB_CA_BUNDLE",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -130,6 +138,20 @@ ENV_DEFAULTS: dict[str, str] = {
     "DB_AUTH_COL_LOGIN": "",
     "DB_AUTH_COL_PASSWORD": "",
     "DB_AUTH_COL_ROLE": "Role",
+    # --- режим SQL-сервера Sql-web-client (sqlweb_*.py) ----------------------
+    "SQLWEB_ENABLED": "true",
+    "SQLWEB_BASE_URL": "",
+    "SQLWEB_LOGIN": "",
+    "SQLWEB_PASSWORD": "",
+    "SQLWEB_ADMIN_PASSWORD": "",
+    "SQLWEB_SESSION_HOURS": "4",
+    "SQLWEB_DEFAULT_CONNECTION_ID": "0",
+    "SQLWEB_TIMEOUT": "30",
+    "SQLWEB_PAGE_SIZE": "10",
+    "SQLWEB_MAX_ROWS_IN_CHAT": "25",
+    "SQLWEB_CELL_LIMIT": "24",
+    "SQLWEB_VERIFY_SSL": "true",
+    "SQLWEB_CA_BUNDLE": "",
 }
 
 # Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
