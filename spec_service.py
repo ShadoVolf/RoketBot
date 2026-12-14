@@ -37,8 +37,8 @@ _MAX_MEASURED_NUMS = 6   # столбцов измерений в таблице
 # Тип измерения — колонка LoadType строки спецификации. Канонизация значений
 # повторяет replace-карту Temperature_Measure.Load_Data.py / Make_Measure.py
 # (Series->SERIES, EqReact->EQREACT, Phisical/Physical->PHYSICAL,
-# Saunders(FR)->SERIES, Saunders (FR+FL)/Saunders(FL)->EQREACT);
-# список вариантов — SpecEditor.constants.LOADTYPE_OPTIONS.
+# Saunders(FR)->SERIES, Saunders (FR+FL)->EQREACT, Saunders(FL)->PHYSICAL,
+# '0'->SERIES); список вариантов — SpecEditor.constants.LOADTYPE_OPTIONS.
 _LOADTYPE_CANON = {
     "series": "SERIES",
     "eqreact": "EQREACT",
@@ -48,7 +48,8 @@ _LOADTYPE_CANON = {
     "saunders(fr)": "SERIES",
     "saunders (fr)": "SERIES",
     "saunders (fr+fl)": "EQREACT",
-    "saunders(fl)": "EQREACT",
+    "saunders(fl)": "PHYSICAL",
+    "0": "SERIES",
 }
 
 # Нежелательные резонансы — группы колонок строки спецификации

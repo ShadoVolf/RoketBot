@@ -88,13 +88,15 @@ import spec_service
 
 
 def t01_load_type_canonicalization():
-    """Канонизация LoadType как в Temperature_Measure.Load_Data."""
+    """Канонизация LoadType как в Temperature_Measure.Load_Data/Make_Measure."""
     cases = {
         "Series": "SERIES", "SERIES": "SERIES",
         "EqReact": "EQREACT", "eqreact": "EQREACT",
         "Phisical": "PHYSICAL", "Physical": "PHYSICAL",
         "Saunders(FR)": "SERIES", "Saunders (FR+FL)": "EQREACT",
-        "NUMERICAL": "NUMERICAL", "0": "0", "": "",
+        "Saunders(FL)": "PHYSICAL",
+        "0": "SERIES",
+        "NUMERICAL": "NUMERICAL", "": "",
     }
     for raw, want in cases.items():
         got = spec_service.build_load_info({"LoadType": raw})
