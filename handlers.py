@@ -9,6 +9,7 @@ from collections import deque
 from typing import Optional
 
 import ai_parser
+import chat_parser
 import error_log_service
 import graph_service
 import interval_service
@@ -16,7 +17,10 @@ import pdf_render
 import protocol_service
 import spec_service
 import stats_service
-from chat_parser import parse
+import sqlweb_service
+from sqlweb_client import SqlWebError
+from chat_parser import parse as _parse_commands
+from chat_parser import mask_password
 from config import SETTINGS
 from rc_client import Incoming, RocketChatClient, RocketChatError
 from spec_resolver import SPEC_MODEL_RE
@@ -46,6 +50,8 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
+  • `sql help` — режим SQL-сервера (Sql-web-client): подключения, таблицы,
+    данные, SQL, экспорт. Вход `sql вход <логин> <пароль>` — только роль «Администратор»
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -91,8 +97,10 @@ class CommandHandler:
             log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
             return
         text = self._strip_mention(inc.text)
+        # пароль из «sql вход …» не попадает в логи (и телеметрию ниже)
         log.info("Разбор запроса от @%s в %s: %r",
-                 inc.username, inc.room_name or inc.room_type, text)
+                 inc.username, inc.room_name or inc.room_type,
+                 mask_password(text))
         started = time.monotonic()
         try:
             self._handle_inner(inc, text)
@@ -100,9 +108,10 @@ class CommandHandler:
             # телеметрия «Метрик» веб-консоли: каждая команда бота пишется в
             # bot_engagement_events (intent, отклик, LLM-доля) — раньше
             # писались только тесты парсера из веб-консоли, поэтому реальные
-            # пользователи и активность в разделе всегда были нулевые
+            # пользователи и активность в разделе всегда были нулевые.
+            # Пароль «sql вход …» маскируется до телеметрии (и в логе выше).
             self._log_engagement_safely(
-                inc, text, started)
+                inc, mask_password(text), started)
 
     def _handle_inner(self, inc: Incoming, text: str) -> None:
         try:
@@ -114,7 +123,7 @@ class CommandHandler:
                 inc.room_id, f"[ERR] {type(e).__name__}: {e}")
             return
         try:
-            parsed = parse(text)
+            parsed = _parse_commands(text)
         except Exception:                            # noqa: BLE001
             log.exception("Ошибка разбора сообщения (id=%s)", inc.msg_id)
             parsed = None
@@ -130,8 +139,15 @@ class CommandHandler:
         intent, params = parsed["intent"], parsed["params"]
         log.info("Разбор: intent=%s params=%s", intent, params)
         try:
-            getattr(self, f"_do_{intent}")(inc.room_id, params)
-            self._last_engagement = {"intent": intent, "success": True}
+            if intent == "sqlweb":
+                # режим SQL-сервера: нужен user_id для сессий + подтверждения
+                self._do_sqlweb(inc, params)
+                self._last_engagement = {
+                    "intent": f"sqlweb.{(params or {}).get('cmd') or 'help'}",
+                    "success": True}
+            else:
+                getattr(self, f"_do_{intent}")(inc.room_id, params)
+                self._last_engagement = {"intent": intent, "success": True}
         except Exception as e:                       # noqa: BLE001
             log.exception("Ошибка обработки %s", intent)
             self.client.send_message(inc.room_id, f"[ERR] {type(e).__name__}: {e}")
@@ -149,7 +165,8 @@ class CommandHandler:
             self._used_llm = False
             error_log_service.log_engagement(
                 inc.username or "unknown", intent,
-                room_id=inc.room_id, command_text=(text or "")[:1000],
+                room_id=inc.room_id,
+                command_text=chat_parser.mask_password(text or "")[:1000],
                 response_ms=max(1, int((time.monotonic() - started) * 1000)),
                 success=success, used_llm=used_llm)
         except Exception:                            # noqa: BLE001
@@ -190,6 +207,9 @@ class CommandHandler:
             self._last_engagement = {"intent": "select.cancel",
                                       "success": True}
             return True
+        if pend.get("kind") == "sql_confirm":
+            # подтверждение операции SQL-режима: «да» / «нет» / «отмена»
+            return self._consume_sql_confirm(room_id, pend, low)
         m = re.fullmatch(r"\d{1,3}", low)
         if not m:
             # не цифра — новая команда в момент активного выбора:
@@ -750,6 +770,167 @@ class CommandHandler:
             return
         self.client.upload_file(
             room_id, png, message=data.get("caption") or label)
+
+    # ------------------------------------------- SQL-режим (Sql-web-client)
+    def _consume_sql_confirm(self, room_id: str, pend: dict, low: str) -> bool:
+        """Ответ на подтверждение операции SQL-режима («да» / «нет»)."""
+        p = pend.get("params") or {}
+        if low in ("да", "yes", "y", "ок", "ok", "подтверждаю", "1"):
+            del self._pending[room_id]
+            log.info("SQL-режим: операция %s подтверждена (комната %s)",
+                     (p.get("payload") or {}).get("kind"), room_id)
+            try:
+                res = sqlweb_service.op_apply_confirm(
+                    p.get("user_id"), p.get("payload") or {})
+            except SqlWebError as e:
+                res = {"ok": False, "msg": f"[ERR] {e}"}
+            except Exception as e:                   # noqa: BLE001
+                log.exception("SQL-режим: подтверждённая операция")
+                res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+            self.client.send_long(room_id, res.get("msg") or "")
+            self._last_engagement = {"intent": "sqlweb.confirm",
+                                      "success": bool(res.get("ok"))}
+            return True
+        if low in ("нет", "no", "n", "не", "0"):
+            del self._pending[room_id]
+            self.client.send_message(room_id, "Отменено — ничего не изменено.")
+            self._last_engagement = {"intent": "sqlweb.confirm",
+                                      "success": True}
+            return True
+        # любой другой текст — не ответ: напоминаем, подтверждение ждёт
+        self.client.send_message(
+            room_id, "Ожидаю подтверждение: `да` — выполнить, "
+            "`нет` / `отмена` — отменить.")
+        self._last_engagement = {"intent": "sqlweb.confirm", "success": False}
+        return True
+
+    def _do_sqlweb(self, inc: Incoming, params: dict) -> None:
+        """Режим SQL-сервера: команды с префиксом `sql …`.
+
+        Доступ — только после `sql вход <логин> <пароль>` (роль
+        «Администратор», см. sqlweb_service.op_login). Справка (`sql help`)
+        и вход доступны без сессии; пароль нигде не логируется.
+        """
+        room_id = inc.room_id
+        cmd = str((params or {}).get("cmd") or "help")
+        # сессии ведём по пользователю; без user_id — по комнате (ЛС)
+        user_id = inc.user_id or f"room:{room_id}"
+        try:
+            if cmd == "help":
+                res = sqlweb_service.op_help(user_id)
+            elif cmd == "login":
+                res = sqlweb_service.op_login(
+                    user_id, inc.username,
+                    str(params.get("login") or ""),
+                    str(params.get("password") or ""))
+            else:
+                if sqlweb_service.session_info(user_id) is None:
+                    self.client.send_message(
+                        room_id,
+                        "Режим SQL закрыт. Вход: `sql вход <логин> <пароль>` "
+                        "(только роль «Администратор»). Справка: `sql help`.")
+                    self._last_engagement = {
+                        "intent": f"sqlweb.{cmd}", "success": False}
+                    return
+                res = self._sqlweb_dispatch(user_id, cmd, params)
+        except SqlWebError as e:
+            res = {"ok": False, "msg": f"[ERR] {e}"}
+        except Exception as e:                       # noqa: BLE001
+            log.exception("SQL-режим: ошибка команды %s", cmd)
+            res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+
+        if res.get("confirm"):
+            # опасная операция — ждём подтверждения («да» / «отмена»)
+            self._pending[room_id] = {
+                "kind": "sql_confirm",
+                "options": [],
+                "params": {"user_id": user_id, "payload": res["confirm"]},
+            }
+            self.client.send_long(
+                room_id,
+                str(res["confirm"].get("preview") or "")
+                + "\n\nПодтвердите: `да` — выполнить, `отмена` — отменить.")
+            return
+        file_path = res.get("file")
+        if file_path:
+            self._send_file(room_id, file_path, message=res.get("msg") or "")
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+            return
+        msg = res.get("msg") or ""
+        if msg:
+            self.client.send_long(room_id, msg)
+
+    @staticmethod
+    def _sqlweb_dispatch(user_id, cmd: str, params: dict) -> dict:
+        """Команда SQL-режима -> операция sqlweb_service."""
+        S = sqlweb_service
+        num = params.get("num")
+        if cmd == "logout":
+            return S.op_logout(user_id)
+        if cmd == "who":
+            return S.op_whoami(user_id)
+        if cmd == "server":
+            return S.op_server(user_id)
+        if cmd == "connections":
+            return S.op_connections(user_id)
+        if cmd == "databases":
+            return S.op_databases(user_id, num)
+        if cmd == "tables":
+            return S.op_tables(user_id, num,
+                               database=str(params.get("database") or ""),
+                               search=str(params.get("search") or ""))
+        if cmd == "structure":
+            return S.op_structure(user_id, num,
+                                  table=str(params.get("table") or ""),
+                                  database=str(params.get("database") or ""))
+        if cmd == "rows":
+            return S.op_rows(user_id, num,
+                             table=str(params.get("table") or ""),
+                             page=int(params.get("page") or 1),
+                             search=str(params.get("search") or ""),
+                             sort=params.get("sort"),
+                             database=str(params.get("database") or ""))
+        if cmd == "next":
+            return S.op_rows_nav(user_id, +1)
+        if cmd == "prev":
+            return S.op_rows_nav(user_id, -1)
+        if cmd == "search":
+            return S.op_rows(user_id, num,
+                             table=str(params.get("table") or ""),
+                             page=1,
+                             search=str(params.get("search") or ""))
+        if cmd == "query":
+            return S.op_query(user_id, num, str(params.get("sql") or ""))
+        if cmd == "script":
+            return S.op_script(user_id, num, str(params.get("sql") or ""))
+        if cmd == "insert":
+            return S.op_insert(user_id, num,
+                               table=str(params.get("table") or ""),
+                               pairs_body=str(params.get("pairs") or ""))
+        if cmd == "update":
+            return S.op_update(user_id, num,
+                               table=str(params.get("table") or ""),
+                               key=str(params.get("key") or ""),
+                               pairs_body=str(params.get("pairs") or ""))
+        if cmd == "delete":
+            return S.op_delete(user_id, num,
+                               table=str(params.get("table") or ""),
+                               key=str(params.get("key") or ""))
+        if cmd == "truncate":
+            return S.op_truncate(user_id, num,
+                                 table=str(params.get("table") or ""))
+        if cmd == "drop":
+            return S.op_drop_table(user_id, num,
+                                   table=str(params.get("table") or ""))
+        if cmd == "export":
+            return S.op_export(user_id, num,
+                               table=str(params.get("table") or ""),
+                               fmt=str(params.get("fmt") or "xlsx"),
+                               search=str(params.get("search") or ""))
+        return S.op_help(user_id)
 
     @staticmethod
     def _tchx_spec_text(spc, measured=None) -> Optional[str]:
