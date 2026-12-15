@@ -696,8 +696,10 @@ def mask_password(text: str) -> str:
     """
     if not text:
         return text
-    m = re.search(r"(?i)\b(?:sql|скл)\s+(?:вход|войти|login|log)\s+(\S+)\s+(.+)$",
-                  text)
+    m = re.search(
+        r"""(?i)\b(?:sql|скл)\s+(?:вход|войти|login|log)\s+"""
+        r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
+        text)
     if not m:
         return text
     return text[:m.start(2)] + "***"
@@ -763,12 +765,16 @@ def parse_sqlweb(text: str) -> Optional[dict]:
         return {"intent": "sqlweb", "params": p}
 
     if cmd == "login":
-        # `sql вход <логин> <пароль>` — пароль обязателен (весь остаток
-        # строки, может содержать пробелы); его отсутствие отдаём сервису —
-        # получит понятную подсказку, пароль нигде не логируется
-        mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
-        p["login"] = mm.group(1) if mm else ""
-        p["password"] = (mm.group(2) or "").strip() if mm else ""
+        # Логин в кавычках может содержать пробелы; пароль — остаток строки
+        # и тоже может содержать пробелы.
+        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        if quoted:
+            p["login"] = quoted.group(2).strip()
+            p["password"] = (quoted.group(3) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            p["login"] = mm.group(1) if mm else ""
+            p["password"] = (mm.group(2) or "").strip() if mm else ""
         return {"intent": "sqlweb", "params": p}
 
     # --- команды с опциональным номером подключения ------------------------

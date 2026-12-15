@@ -431,6 +431,10 @@ def test_parser() -> None:
         ("sql фигня", "help", {}),
         ("sql вход admin s3cret", "login",
          {"login": "admin", "password": "s3cret"}),
+        ('sql вход "Прокофьев Д.В." s3cret', "login",
+         {"login": "Прокофьев Д.В.", "password": "s3cret"}),
+        ("sql вход 'Прокофьев Д.В.' s3cret with spaces", "login",
+         {"login": "Прокофьев Д.В.", "password": "s3cret with spaces"}),
         ("sql вход admin", "login", {"login": "admin", "password": ""}),
         ("sql выход", "logout", {}),
         ("sql кто", "who", {}),
@@ -496,6 +500,10 @@ def test_parser() -> None:
     check("маска: пароль с пробелами",
           mask_password("sql вход admin s3cret 45") == "sql вход admin ***",
           mask_password("sql вход admin s3cret 45"))
+    check("маска: логин с пробелами сохраняется целиком",
+          mask_password('sql вход "Прокофьев Д.В." s3cret') ==
+          'sql вход "Прокофьев Д.В." ***',
+          mask_password('sql вход "Прокофьев Д.В." s3cret'))
     check("маска: без пароля не меняется",
           mask_password("sql вход admin") == "sql вход admin")
     check("маска: чужой текст не меняется",
