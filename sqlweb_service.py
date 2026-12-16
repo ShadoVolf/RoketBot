@@ -918,6 +918,65 @@ def op_ai_sql_show(user_id: int, num: Optional[int], phrase: str,
     return {"ok": True, "msg": msg, "ai_sql": sql}
 
 
+def op_ai_command_create(user_id: int, num: Optional[int], name: str,
+                         phrase: str, category: str = "",
+                         access_spec: str = "") -> dict:
+    """`sql ai команда <имя> <описание>`: LLM пишет сценарий и сохраняет.
+
+    LLM составляет SQL по описанию (как `sql ai`), сценарий показывается
+    пользователю, а команда сохраняется только после подтверждения «да»
+    (confirm kind='cmd_save' — выполняет command_service.op_apply_confirm).
+    Требует сессию SQL-режима (как и всё создание команд).
+    """
+    import command_service
+    sess = require_session(user_id)
+    nerr = command_service.validate_name(name)
+    if nerr:
+        return {"ok": False, "msg": nerr}
+    phrase = (phrase or "").strip()
+    if not phrase:
+        return {"ok": False, "msg": "Опишите сценарий: `sql ai команда "
+                "<имя> [категория <кат>] [доступ <уровень>] <описание>` — "
+                "например `sql ai команда <последние> 10 последних строк "
+                "psidata по id`."}
+    if access_spec:
+        access, roles, aerr = command_service.parse_access_spec(access_spec)
+        if aerr:
+            return {"ok": False, "msg": aerr}
+    else:
+        access, roles = command_service.ACCESS_SQL, []
+    category = (category or "").strip() or command_service.DEFAULT_CATEGORY
+    gen = _ai_generate(user_id, num, phrase)
+    if not gen.get("ok"):
+        return gen
+    sql = gen["sql"]
+    notes = gen["notes"]
+    conn = gen["conn"]
+    label = command_service.access_label(access, roles)
+    overwrite = ""
+    existing = command_service.get_command(name)
+    if existing is not None:
+        overwrite = (f"\nВнимание: команда <{name}> уже существует — после "
+                     "сохранения она будет заменена.")
+    preview = (f"LLM составила сценарий для команды <{name}> по фразе "
+               f"«{phrase[:200]}»:\n```sql\n{sql}\n```"
+               + (f"\nЗаметка: {notes}" if notes else "")
+               + f"\nКатегория: «{category}», доступ: {label}."
+               + (f"\nПлейсхолдеры: {', '.join(sorted(set(command_service.PLACEHOLDER_RE.findall(sql)), key=int))} — при выполнении подставляются данные `Команда <{name}> <данные> …`."
+                  if command_service.PLACEHOLDER_RE.search(sql) else "")
+               + f"\nСервер: {_conn_label(conn)}.{overwrite}")
+    return {"ok": False, "confirm": {
+        "kind": "cmd_save",
+        "name": name.strip(),
+        "body": sql,
+        "category": category,
+        "access": access,
+        "roles": roles or [],
+        "created_by": sess.get("username") or "",
+        "preview": preview,
+    }}
+
+
 def op_script(user_id: int, num: Optional[int], sql: str, database: str = "",
               confirmed: bool = False) -> dict:
     sess = require_session(user_id)
@@ -1190,6 +1249,31 @@ SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-we
 *SQL*
   • `sql запрос [N] <SQL>` — один оператор (SELECT, UPDATE, ...)
   • `sql скрипт [N] <SQL; SQL; ...>` — пакет операторов
+
+*Сохранённые команды (SQL-сценарии с короткими именами)*
+  • `sql команды [категория <имя>]` — список доступных команд с уровнем
+    доступа (в обычном чате — `список команд [категория <имя>]`)
+  • `sql категории` — список категорий команд
+  • `sql команда <имя> [<данные> …]` — выполнить команду (то же, что
+    `Команда <имя> [<данные> …]` без префикса; данные — каждое в своих
+    угловых скобках, подставляются в плейсхолдеры {1}, {2}, …)
+  • `sql команда показать <имя>` — тело и параметры команды
+  • `sql команда изменить <имя> [категория <имя>] [доступ <уровень>]` —
+    сменить категорию и/или уровень доступа
+  • `sql команда удалить <имя>` — удалить команду (с подтверждением)
+  • `Сценарий <SQL или сценарий> Сохранить команду <имя> [категория <имя>]
+    [доступ <уровень>]` — сохранить команду; категория по умолчанию «все»
+    (создаётся, если её нет), доступ по умолчанию SQL
+  • `sql ai команда <имя> [категория <имя>] [доступ <уровень>] <описание>` —
+    LLM напишет сценарий по описанию, покажет его и сохранит команду
+    после подтверждения «да» (выключатель SQLWEB_LLM_SQL)
+
+Уровни доступа: `SQL` — только в режиме SQL; `Общая` — всем, выводится
+в HELP чата; `Скрытая` — всем, но без HELP; `Доступ:Роль1,Роль2` — только
+перечисленным ролям (вход: `вход <логин> <пароль>` — как `sql вход`, но
+роль допустима любая; вошедший администратор имеет доступ ко всем
+командам). Выполнение команд с изменяющими операторами — только после
+подтверждения «да», как у `sql запрос`.
 
 *LLM-помощники (каждый отключается в .env)*
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его;

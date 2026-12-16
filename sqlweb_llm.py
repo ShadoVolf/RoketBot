@@ -83,6 +83,7 @@ _ALLOWED_CMDS = frozenset({
     "server", "connections", "databases", "tables", "structure", "rows",
     "next", "prev", "search", "query", "script", "insert", "update",
     "delete", "truncate", "drop", "export",
+    "cmd_list", "cmd_categories",
 })
 
 # белые списки параметров команд (всё прочее модель присылает зря)
@@ -105,6 +106,8 @@ _PARAM_ALLOW: dict[str, frozenset] = {
     "truncate": frozenset({"num", "table"}),
     "drop": frozenset({"num", "table"}),
     "export": frozenset({"num", "table", "fmt", "search"}),
+    "cmd_list": frozenset({"category"}),
+    "cmd_categories": frozenset(),
 }
 
 # обязательный параметр каждой команды (нет — модель ошиблась, разбираем None)
@@ -145,6 +148,9 @@ _COMMAND_PROMPT = """Ты — парсер команд режима SQL-сер�
   truncate {table} — опустошить таблицу
   drop {table} — удалить таблицу целиком
   export {table, fmt, search} — выгрузить таблицу в файл (fmt: "xlsx"/"csv")
+  cmd_list {category} — список сохранённых команд с уровнем доступа;
+    category — имя категории, если пользователь назвал её
+  cmd_categories — список категорий сохранённых команд
 Правила:
   * Отвечай ТОЛЬКО JSON, без пояснений и без markdown-блока.
   * Если фраза не про базы данных, таблицы или SQL — ответь {"cmd": "unknown"}.
@@ -158,6 +164,9 @@ _COMMAND_PROMPT = """Ты — парсер команд режима SQL-сер�
   «дальше» -> {"cmd": "next"}
   «выгрузи csv users с текстом ван» -> {"cmd": "export", "table": "users", "fmt": "csv", "search": "ван"}
   «select id from users where age > 30» -> {"cmd": "query", "sql": "select id from users where age > 30"}
+  «сохранённые команды» -> {"cmd": "cmd_list"}
+  «команды категории отчёты» -> {"cmd": "cmd_list", "category": "отчёты"}
+  «категории команд» -> {"cmd": "cmd_categories"}
   «что на обед» -> {"cmd": "unknown"}"""
 
 

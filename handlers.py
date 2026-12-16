@@ -10,6 +10,7 @@ from typing import Optional
 
 import ai_parser
 import chat_parser
+import command_service
 import error_log_service
 import graph_service
 import interval_service
@@ -57,6 +58,12 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
     (SELECT сразу, изменения — после подтверждения; SQLWEB_LLM_SQL)
   • `sql показать <описание>` — LLM напишет SQL по фразе и выведет его
     в чат без выполнения — проверка запроса перед запуском
+  • `Команда <имя> [<данные> …]` — выполнить сохранённую SQL-команду
+    (данные — каждое в своих угловых скобках, например `Команда <стат> <456> <FL>`)
+  • `список команд [категория <имя>]` — доступные вам сохранённые команды;
+    `список категорий` — категории
+  • `вход <логин> <пароль>` — вход для команд с доступом по роли
+    (логин/пароль как у `sql вход`, роль любая); `выход` — закрыть сессию
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -70,6 +77,13 @@ ERROR_TEXT = ("Не удалось обработать запрос. Прове
 
 # сколько последних сообщений помним как обработанные (дедупликация)
 SEEN_MEMORY = 500
+
+# интенты сохранённых команд (command_service) — обрабатываются с inc
+# (нужен user_id для сессий/прав), см. _do_user_command
+_SAVED_CMD_INTENTS = frozenset({
+    "cmd_run", "cmd_save", "cmd_modify", "cmd_delete", "cmd_show",
+    "cmd_list", "cmd_categories", "user_login", "user_logout",
+})
 
 
 class CommandHandler:
@@ -155,6 +169,10 @@ class CommandHandler:
                 self._last_engagement = {
                     "intent": f"sqlweb.{(params or {}).get('cmd') or 'help'}",
                     "success": True}
+            elif intent in _SAVED_CMD_INTENTS:
+                # сохранённые команды: нужен user_id для сессий и прав
+                self._do_user_command(inc, intent, params)
+                self._last_engagement = {"intent": intent, "success": True}
             else:
                 getattr(self, f"_do_{intent}")(inc.room_id, params)
                 self._last_engagement = {"intent": intent, "success": True}
@@ -372,7 +390,33 @@ class CommandHandler:
 
     # ------------------------------------------------------------ intents
     def _do_help(self, room_id: str, params: dict) -> None:
-        self.client.send_message(room_id, HELP_TEXT)
+        msg = HELP_TEXT
+        # раздел общих сохранённых команд (уровень «Общая»); при недоступной
+        # БД справка остаётся обычной — без списка
+        try:
+            public = command_service.public_commands()
+            if public:
+                lines = ["", "Сохранённые общие команды (вызов: "
+                         "`Команда <имя> [<данные> …]`):"]
+                for c in public[:40]:
+                    args = ""
+                    ph = sorted({int(n) for n in
+                                 command_service.PLACEHOLDER_RE.findall(
+                                     c["body"])})
+                    if ph:
+                        args = " " + " ".join(
+                            f"<{i}>" for i in range(1, max(ph) + 1))
+                    cat = (f" — категория «{c['category']}»"
+                           if c["category"] != command_service.DEFAULT_CATEGORY
+                           else "")
+                    lines.append(f"  • `Команда <{c['name']}>{args}`{cat}")
+                if len(public) > 40:
+                    lines.append(f"  … и ещё {len(public) - 40} — "
+                                 "`список команд`")
+                msg = HELP_TEXT + "\n" + "\n".join(lines)
+        except Exception:                              # noqa: BLE001
+            log.debug("HELP: список общих команд недоступен", exc_info=True)
+        self.client.send_message(room_id, msg)
 
     # сколько графиков плотности отправляем в чат за один запрос
     _STAT_MAX_PLOTS = 4
@@ -808,15 +852,23 @@ class CommandHandler:
         p = pend.get("params") or {}
         if low in ("да", "yes", "y", "ок", "ok", "подтверждаю", "1"):
             del self._pending[room_id]
-            log.info("SQL-режим: операция %s подтверждена (комната %s)",
-                     (p.get("payload") or {}).get("kind"), room_id)
+            payload = p.get("payload") or {}
+            log.info("Подтверждение: операция %s (комната %s)",
+                     payload.get("kind"), room_id)
             try:
-                res = sqlweb_service.op_apply_confirm(
-                    p.get("user_id"), p.get("payload") or {})
+                if payload.get("kind") in ("cmd_save", "cmd_run",
+                                            "cmd_delete"):
+                    # сохранённые команды: доступ проверен при создании
+                    # подтверждения (сессия не обязательна)
+                    res = command_service.op_apply_confirm(
+                        p.get("user_id"), payload)
+                else:
+                    res = sqlweb_service.op_apply_confirm(
+                        p.get("user_id"), payload)
             except SqlWebError as e:
                 res = {"ok": False, "msg": f"[ERR] {e}"}
             except Exception as e:                   # noqa: BLE001
-                log.exception("SQL-режим: подтверждённая операция")
+                log.exception("Подтверждённая операция %s", payload.get("kind"))
                 res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
             self.client.send_long(room_id, res.get("msg") or "")
             self._last_engagement = {"intent": "sqlweb.confirm",
@@ -839,8 +891,9 @@ class CommandHandler:
         """Режим SQL-сервера: команды с префиксом `sql …`.
 
         Доступ — только после `sql вход <логин> <пароль>` (роль
-        «Администратор», см. sqlweb_service.op_login). Справка (`sql help`)
-        и вход доступны без сессии; пароль нигде не логируется.
+        «Администратор», см. sqlweb_service.op_login). Справка (`sql help`),
+        вход, списки/выполнение сохранённых команд и вход для команд
+        доступны без сессии; пароль нигде не логируется.
         """
         room_id = inc.room_id
         cmd = str((params or {}).get("cmd") or "help")
@@ -854,6 +907,28 @@ class CommandHandler:
                     user_id, inc.username,
                     str(params.get("login") or ""),
                     str(params.get("password") or ""))
+            elif cmd in ("cmd_list", "cmd_categories", "cmd_run",
+                         "cmd_modify", "cmd_delete", "cmd_show"):
+                # сохранённые команды: доступ проверяет command_service
+                # (уровни SQL/Общая/Скрытая/Доступ), сессия не обязательна
+                res = self._command_op(user_id, inc.username, cmd, params)
+            elif cmd == "nl_cmd_create":
+                # `sql ai команда …` — LLM пишет сценарий и сохраняет
+                # команду после подтверждения (только SQL-режим)
+                if sqlweb_service.session_info(user_id) is None:
+                    self.client.send_message(
+                        room_id,
+                        "Режим SQL закрыт. Вход: `sql вход <логин> <пароль>` "
+                        "(только роль «Администратор»). Справка: `sql help`.")
+                    self._last_engagement = {
+                        "intent": f"sqlweb.{cmd}", "success": False}
+                    return
+                res = sqlweb_service.op_ai_command_create(
+                    user_id, params.get("num"),
+                    str(params.get("name") or ""),
+                    str(params.get("phrase") or ""),
+                    category=str(params.get("category") or ""),
+                    access_spec=str(params.get("access_spec") or ""))
             else:
                 if sqlweb_service.session_info(user_id) is None:
                     self.client.send_message(
@@ -870,6 +945,10 @@ class CommandHandler:
             log.exception("SQL-режим: ошибка команды %s", cmd)
             res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
 
+        self._send_op_result(room_id, user_id, res)
+
+    def _send_op_result(self, room_id: str, user_id, res: dict) -> None:
+        """Ответ операции SQL-режима/команд: подтверждение, файл или текст."""
         if res.get("confirm"):
             # опасная операция — ждём подтверждения («да» / «отмена»)
             self._pending[room_id] = {
@@ -893,6 +972,96 @@ class CommandHandler:
         msg = res.get("msg") or ""
         if msg:
             self.client.send_long(room_id, msg)
+
+    # ---------------------------------------- сохранённые команды бота
+    def _do_user_command(self, inc: Incoming, intent: str, params: dict) -> None:
+        """Сохранённые команды: выполнение, сохранение, списки, вход/выход.
+
+        Грамматика — chat_parser.parse_user_commands; права и уровни
+        доступа — command_service (см. докстринг модуля).
+        """
+        room_id = inc.room_id
+        user_id = inc.user_id or f"room:{room_id}"
+        try:
+            res = self._command_op(user_id, inc.username, intent, params)
+        except ConnectionError as e:
+            res = {"ok": False, "msg": f"[ERR] {e}"}
+        except Exception as e:                       # noqa: BLE001
+            log.exception("Сохранённые команды: ошибка %s", intent)
+            res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+        self._send_op_result(room_id, user_id, res)
+
+    @staticmethod
+    def _command_op(user_id, rc_username: str, intent: str,
+                    params: dict) -> dict:
+        """Интент сохранённой команды -> операция command_service."""
+        p = params or {}
+        if intent == "cmd_run":
+            if p.get("bad"):
+                return {"ok": False, "msg":
+                        "Неверный формат данных: каждое данное — в своих "
+                        "угловых скобках, например `Команда <имя> <456> <FL>`."}
+            name = str(p.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "msg": "Укажите имя команды: "
+                        "`Команда <имя> [<данные> …]`."}
+            return command_service.op_run(user_id, rc_username, name,
+                                           p.get("data") or [])
+        if intent == "cmd_save":
+            spec = str(p.get("access_spec") or "").strip()
+            if spec:
+                access, roles, err = command_service.parse_access_spec(spec)
+                if err:
+                    return {"ok": False, "msg": err}
+            else:
+                # доступ не указан — по умолчанию SQL (как в задании)
+                access, roles = command_service.ACCESS_SQL, []
+            return command_service.op_save_scenario(
+                user_id, rc_username,
+                body=str(p.get("body") or ""),
+                name=str(p.get("name") or ""),
+                category=str(p.get("category") or ""),
+                access=access, roles=roles or None)
+        if intent == "cmd_modify":
+            name = str(p.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "msg": "Укажите имя команды: "
+                        "`Команда Изменить <имя> [категория <кат>] "
+                        "[доступ <уровень>]`."}
+            if str(p.get("access_spec") or "").strip():
+                access, roles, err = command_service.parse_access_spec(
+                    str(p.get("access_spec")))
+                if err:
+                    return {"ok": False, "msg": err}
+            else:
+                access, roles = None, None
+            return command_service.op_modify(
+                user_id, name,
+                category=str(p.get("category") or "").strip() or None,
+                access=access, roles=roles or None)
+        if intent == "cmd_delete":
+            name = str(p.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "msg": "Укажите имя команды: "
+                        "`Команда Удалить <имя>`."}
+            return command_service.op_delete_ask(user_id, name)
+        if intent == "cmd_show":
+            name = str(p.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "msg": "Укажите имя команды: "
+                        "`Команда Показать <имя>`."}
+            return command_service.op_show(user_id, name)
+        if intent == "cmd_list":
+            return command_service.op_list(
+                user_id, str(p.get("category") or "").strip(),
+                in_sql_mode=True)
+        if intent == "cmd_categories":
+            return command_service.op_categories()
+        if intent == "user_login":
+            return command_service.op_login(
+                user_id, rc_username,
+                str(p.get("login") or ""), str(p.get("password") or ""))
+        return command_service.op_logout(user_id)
 
     @staticmethod
     def _sqlweb_dispatch(user_id, cmd: str, params: dict) -> dict:
