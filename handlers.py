@@ -17,6 +17,7 @@ import pdf_render
 import protocol_service
 import spec_service
 import stats_service
+import sqlweb_llm
 import sqlweb_service
 from sqlweb_client import SqlWebError
 from chat_parser import parse as _parse_commands
@@ -52,6 +53,8 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
   • `sql help` — режим SQL-сервера (Sql-web-client): подключения, таблицы,
     данные, SQL, экспорт. Вход `sql вход <логин> <пароль>` — только роль «Администратор»
+  • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его
+    (SELECT сразу, изменения — после подтверждения; SQLWEB_LLM_SQL)
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -129,6 +132,11 @@ class CommandHandler:
             parsed = None
         used_llm = False
         if parsed is None:
+            # вошедший в SQL-режим пишет фразу — пробуем понять её как
+            # команду режима (LLM, отключаемо SQLWEB_LLM_ENABLED)
+            parsed = self._sqlweb_nl_parse(inc, text)
+            used_llm = parsed is not None
+        if parsed is None:
             parsed = self._ai_parse(text)
             used_llm = parsed is not None
         if parsed is None:
@@ -184,6 +192,27 @@ class CommandHandler:
         if parsed:
             log.info("Разбор (AI): intent=%s params=%s",
                      parsed["intent"], parsed["params"])
+            self._used_llm = True
+        return parsed
+
+    def _sqlweb_nl_parse(self, inc: Incoming, text: str) -> Optional[dict]:
+        """Естественная фраза -> команда SQL-режима (LLM, отключаемо).
+
+        Работает только для вошедших в SQL-режим: без сессии фразы не
+        трогаем, чтобы не мешать обычным командам бота. Включатель —
+        SQLWEB_LLM_ENABLED (плюс общий LLM_ENABLED).
+        """
+        if not SETTINGS.sqlweb_llm_enabled:
+            return None
+        user_id = inc.user_id or f"room:{inc.room_id}"
+        if sqlweb_service.session_info(user_id) is None:
+            return None
+        try:
+            parsed = sqlweb_llm.parse_command(text)
+        except Exception:                            # noqa: BLE001
+            log.exception("Ошибка LLM-разбора фразы (SQL-режим)")
+            return None
+        if parsed:
             self._used_llm = True
         return parsed
 
@@ -892,7 +921,8 @@ class CommandHandler:
                              page=int(params.get("page") or 1),
                              search=str(params.get("search") or ""),
                              sort=params.get("sort"),
-                             database=str(params.get("database") or ""))
+                             database=str(params.get("database") or ""),
+                             page_size=params.get("page_size"))
         if cmd == "next":
             return S.op_rows_nav(user_id, +1)
         if cmd == "prev":
@@ -906,6 +936,8 @@ class CommandHandler:
             return S.op_query(user_id, num, str(params.get("sql") or ""))
         if cmd == "script":
             return S.op_script(user_id, num, str(params.get("sql") or ""))
+        if cmd == "nl_sql":
+            return S.op_ai_sql(user_id, num, str(params.get("phrase") or ""))
         if cmd == "insert":
             return S.op_insert(user_id, num,
                                table=str(params.get("table") or ""),

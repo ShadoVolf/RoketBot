@@ -27,6 +27,8 @@ from typing import Any, Optional
 
 import sqlweb_client
 from sqlweb_client import SqlWebClient, SqlWebError
+import pdf_render
+import sqlweb_llm
 from chat_parser import mask_password  # noqa: F401 — реэкспорт для тестов
 from config import SETTINGS
 
@@ -109,6 +111,10 @@ def mode_enabled() -> bool:
 
 # ================================================================= клиент
 _client: Optional[SqlWebClient] = None
+# кэш ответа GET /api/queries/limits (default_limit/max_rows/...) —
+# обновляется не чаще раза в 5 минут, при ошибке сервера — пустой dict
+_limits_cache: tuple[float, dict] = (0.0, {})
+_LIMITS_TTL_SEC = 300.0
 
 
 def client() -> SqlWebClient:
@@ -123,6 +129,39 @@ def drop_client() -> None:
     """Сбросить клиент (после изменения настроек .env в веб-консоли)."""
     global _client
     _client = None
+
+
+def server_limits() -> dict:
+    """Лимиты SQL-режима сервера (GET /api/queries/limits) с кэшем.
+
+    Согласованность: сервер ОТКЛОНЯЕТ limit вне 1..max_rows (HTTP 400,
+    max_rows_exceeded), поэтому максимум берётся именно из его ответа.
+    """
+    global _limits_cache
+    ts, cached = _limits_cache
+    if cached and time.time() - ts < _LIMITS_TTL_SEC:
+        return cached
+    try:
+        limits = client().query_limits() or {}
+    except SqlWebError:
+        limits = {}
+    if limits:
+        _limits_cache = (time.time(), limits)
+    return limits
+
+
+def _server_max_rows() -> int:
+    """Максимум строк SELECT на сервере (0 — неизвестен, лимит не передаём)."""
+    try:
+        return int(server_limits().get("max_rows") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def reset_limits_cache() -> None:
+    """Сбросить кэш лимитов (после смены настроек/сервера в веб-консоли)."""
+    global _limits_cache
+    _limits_cache = (0.0, {})
 
 
 # ========================================================= вход/выход режима
@@ -479,11 +518,7 @@ def format_server_status(health: dict, me: dict) -> str:
     if me:
         lines.append(f"  бот как пользователь: {me.get('login')} "
                      f"(роль {me.get('role')})")
-    limits = {}
-    try:
-        limits = client().query_limits() or {}
-    except SqlWebError:
-        pass
+    limits = server_limits()
     if limits:
         lines.append(f"  лимиты SQL: строк до {limits.get('max_rows')}, "
                      f"таймаут до {limits.get('max_timeout_ms')} мс")
@@ -684,13 +719,165 @@ def op_query(user_id: int, num: Optional[int], sql: str, database: str = "",
             "preview": (f"SQL изменяет данные:\n```\n{sql.strip()[:800]}"
                         f"\n```\nПодключение {_conn_label(conn)}.")}
     }
+    # Согласованность лимитов: без limit сервер вернёт лишь default_limit
+    # (обычно 500 строк), и полный результат в PDF не попадёт. Для читающих
+    # SELECT при включённом PDF запрашиваем максимум сервера (max_rows из
+    # /api/queries/limits); limit вне 1..max_rows сервер отклонил бы (HTTP 400).
+    query_kwargs: dict[str, Any] = {
+        "database": database,
+        "confirm_no_where": bool(confirmed),
+    }
+    if not _write_sql(sql) and _pdf_enabled():
+        max_rows = _server_max_rows()
+        if max_rows:
+            query_kwargs["limit"] = max_rows
     try:
-        res = client().query(int(conn["id"]), sql, database=database,
-                             confirm_no_where=bool(confirmed))
+        res = client().query(int(conn["id"]), sql, **query_kwargs)
     except SqlWebError as e:
         return {"ok": False, "msg": f"[ERR] {e}"}
     sess["conn_id"] = conn.get("id")
-    return {"ok": True, "msg": format_query_result(res, sql)}
+    out = {"ok": True, "msg": format_query_result(res, sql)}
+    out.update(_maybe_query_pdf(res, sql, conn))
+    return out
+
+
+# ------------------------------------------------ большой SELECT -> PDF
+def _pdf_enabled() -> bool:
+    """PDF-выгрузка больших выборок включена (SQLWEB_QUERY_PDF)."""
+    return bool(SETTINGS.sqlweb_query_pdf)
+
+
+def _pdf_rows_min() -> int:
+    """Порог строк результата, начиная с которого результат уходит в PDF."""
+    return max(1, SETTINGS.sqlweb_pdf_rows_min or 50)
+
+
+def _maybe_query_pdf(res: dict, sql: str, conn: dict) -> dict:
+    """Большой SELECT -> полный результат PDF-файлом (превью — в чате).
+
+    Возвращает {'file': путь, 'msg': текст} или {} — тогда в чат уходит
+    обычное сообщение целиком.
+    """
+    if res.get("kind") != "select" or not _pdf_enabled():
+        return {}
+    rows = int(res.get("row_count") or len(res.get("rows") or []))
+    if rows < _pdf_rows_min():
+        return {}
+    limit = max(1, SETTINGS.sqlweb_max_rows_in_chat or 25)
+    path = pdf_render.make_filename(
+        "sql_query", re.sub(r"\s+", "_", sql.strip())[:40])
+    try:
+        pdf_render.query_pdf(res, sql, _conn_label(conn), path)
+    except Exception:                                 # noqa: BLE001
+        log.exception("SQL-режим: PDF результата не собран")
+        return {}
+    preview = dict(res)
+    if len(preview.get("rows") or []) > limit:
+        preview["rows"] = preview["rows"][:limit]
+    msg = format_query_result(preview, sql)
+    msg += (f"\nПолный результат ({rows} строк) отправлен PDF-файлом "
+            f"(в чате — первые {min(limit, rows)}).")
+    return {"file": path, "msg": msg}
+
+
+# ------------------------------------------------------- LLM пишет SQL
+def _llm_gen_enabled() -> bool:
+    """LLM-генерация SQL включена (LLM_ENABLED и SQLWEB_LLM_SQL)."""
+    return bool(SETTINGS.llm_enabled and SETTINGS.sqlweb_llm_sql)
+
+
+def _schema_context(conn_id: int, tables: list[dict], phrase: str,
+                    database: str) -> str:
+    """Схема для LLM: имена таблиц + колонки упомянутых во фразе.
+
+    Данные в запрос к LLM не уходят — только имена таблиц, колонки и ключи.
+    Число таблиц ограничено SQLWEB_LLM_MAX_TABLES, число структур —
+    SQLWEB_LLM_SCHEMA_LIMIT (каждая структура — отдельный запрос к серверу).
+    """
+    names = [str(t.get("name") or "") for t in tables]
+    names = [n for n in names if n]
+    shown = names[:max(1, SETTINGS.sqlweb_llm_max_tables or 40)]
+    low = phrase.lower()
+    mentioned = [n for n in names if n.lower() in low]
+    limit = max(1, SETTINGS.sqlweb_llm_schema_limit or 3)
+    struct_names = mentioned[:limit]
+    # во фразе нет точного имени таблицы («покажи пользователей») — отдаём
+    # структуру первых таблиц, чтобы LLM видел колонки
+    if len(struct_names) < limit:
+        for n in names:
+            if len(struct_names) >= limit:
+                break
+            if n not in struct_names:
+                struct_names.append(n)
+    lines = []
+    for n in shown:
+        line = f"- {n}"
+        if n in struct_names:
+            try:
+                info = client().structure(conn_id, n, database=database)
+            except SqlWebError:
+                info = {}
+            cols = ", ".join(
+                " ".join(str(x) for x in (c.get("name"),
+                                           c.get("data_type") or "")).strip()
+                for c in (info.get("columns") or [])[:40])
+            if cols:
+                line += f" (колонки: {cols})"
+            pk = [str(x) for x in (info.get("primary_key") or [])]
+            if pk:
+                line += f" [PK: {', '.join(pk)}]"
+        lines.append(line)
+    if len(names) > len(shown):
+        lines.append(f"- … всего таблиц {len(names)}, показаны первые "
+                     f"{len(shown)}")
+    return "\n".join(lines) if lines else "(таблиц не найдено)"
+
+
+def op_ai_sql(user_id: int, num: Optional[int], phrase: str,
+              database: str = "") -> dict:
+    """`sql ai <фраза>`: LLM пишет SQL по описанию, бот выполняет его.
+
+    SELECT выполняется сразу (большие выборки — с PDF, как у `sql запрос`),
+    изменяющие операторы — через обычный диалог подтверждения «да»/«отмена».
+    Сгенерированный SQL всегда показывается в чате.
+    """
+    sess = require_session(user_id)
+    if not _llm_gen_enabled():
+        return {"ok": False, "msg": "Генерация SQL через LLM выключена "
+                "(SQLWEB_LLM_SQL=false)."}
+    phrase = (phrase or "").strip()
+    if not phrase:
+        return {"ok": False, "msg": "Опишите запрос: `sql ai <что выбрать>` — "
+                "например `sql ai 10 последних строк psidata по id`."}
+    conn, err = resolve_connection(sess, num)
+    if err:
+        return {"ok": False, "msg": err}
+    conn_id = int(conn["id"])
+    try:
+        tables = client().tables(conn_id, database=database)
+    except SqlWebError as e:
+        return {"ok": False, "msg": f"[ERR] {e}"}
+    sess["conn_id"] = conn_id
+    schema = _schema_context(conn_id, tables, phrase, database)
+    gen = sqlweb_llm.generate_sql(phrase, conn, schema)
+    if not gen.get("ok"):
+        return {"ok": False, "msg": gen.get("msg")
+                or "LLM не смогла составить SQL."}
+    sql = str(gen["sql"])
+    notes = str(gen.get("notes") or "").strip()
+    head = (f"SQL по фразе «{phrase[:200]}»:\n```sql\n{sql}\n```"
+            + (f"\nЗаметка: {notes}" if notes else ""))
+    # выполнение через обычный конвейер: SELECT сразу, изменения — confirm
+    res = op_query(user_id, num, sql, database=database)
+    if res.get("confirm"):
+        res["confirm"]["preview"] = (
+            f"SQL сгенерирован LLM по фразе «{phrase[:200]}»."
+            + (f"\nЗаметка: {notes}" if notes else "")
+            + "\n\n" + str(res["confirm"].get("preview") or ""))
+        return res
+    res["msg"] = head + "\n\n" + str(res.get("msg") or "")
+    res["ai_sql"] = sql
+    return res
 
 
 def op_script(user_id: int, num: Optional[int], sql: str, database: str = "",
@@ -938,6 +1125,8 @@ def op_export(user_id: int, num: Optional[int], table: str, fmt: str = "xlsx",
 # ================================================================ справка
 SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-web-client из чата.
 Доступ: только роль «Администратор», вход `sql вход <логин> <пароль>`.
+Если в логине есть пробелы, заключите его в кавычки:
+`sql вход "Прокофьев Д.В." <пароль>`. Пароль может содержать пробелы.
 
 *Сессия и обзор*
   • `sql сервер` — статус сервера Sql-web-client
@@ -964,9 +1153,19 @@ SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-we
   • `sql запрос [N] <SQL>` — один оператор (SELECT, UPDATE, ...)
   • `sql скрипт [N] <SQL; SQL; ...>` — пакет операторов
 
+*LLM-помощники (каждый отключается в .env)*
+  • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его;
+    SELECT сразу, изменяющие операторы — после подтверждения
+    (выключатель SQLWEB_LLM_SQL)
+  • обычные фразы вошедшего администратора («покажи таблицы»,
+    «структура psidata») бот переводит в команды режима
+    (выключатель SQLWEB_LLM_ENABLED)
+
 Значения: текст в кавычках или без, NULL, true/false, числа.
 Изменяющие SQL-операторы (UPDATE/DELETE без WHERE и т.п.) бот выполняет
-только после подтверждения. Пароль в чате нигде не сохраняется и не пишется
+только после подтверждения. Результат SELECT от SQLWEB_PDF_ROWS_MIN строк
+уходит полным PDF-файлом (в чате — превью первых строк; SQLWEB_QUERY_PDF).
+Пароль в чате нигде не сохраняется и не пишется
 в логи — в телеметрию команда попадает в маскированном виде."""
 
 

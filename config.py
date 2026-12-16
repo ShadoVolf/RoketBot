@@ -144,12 +144,16 @@ class Settings:
     # REST API сервера Sql-web-client (ветка feat/table-designer). Бот входит
     # сервисной учёткой (SQLWEB_LOGIN/SQLWEB_PASSWORD) и держит пару JWT
     # (access+refresh) с автоматическим обновлением.
-    # Пустой SQLWEB_BASE_URL = режим выключен (команды «sql …» дают подсказку).
+    # Дефолты (задание 4): сервер D-0215:8000, учётка admin/admin — это
+    # начальный администратор, который сервер Sql-web-client создаёт сам при
+    # первом старте (bootstrap_admin: admin_initial_password = "admin").
+    # Пустое значение в .env НЕ выключает дефолт (режим работает с D-0215);
+    # отключить режим целиком: SQLWEB_ENABLED=false.
     sqlweb_enabled: bool = _get("SQLWEB_ENABLED", "true").lower() not in (
         "0", "false", "no", "off")
-    sqlweb_base_url: str = _get("SQLWEB_BASE_URL")
-    sqlweb_login: str = _get("SQLWEB_LOGIN")
-    sqlweb_password: str = _get("SQLWEB_PASSWORD")
+    sqlweb_base_url: str = _get("SQLWEB_BASE_URL") or "http://D-0215:8000"
+    sqlweb_login: str = _get("SQLWEB_LOGIN") or "admin"
+    sqlweb_password: str = _get("SQLWEB_PASSWORD") or "admin"
     # Запасной пароль входа в режим SQL в чате, когда таблица пользователей
     # MySQL недоступна (аналог WEB_UI_PASSWORD веб-консоли). Логин при этом
     # не проверяется, роль считается «Администратор (локальный доступ)».
@@ -169,6 +173,33 @@ class Settings:
     sqlweb_max_rows_in_chat: int = _get_int("SQLWEB_MAX_ROWS_IN_CHAT", 25)
     # Ширина ячейки таблицы в чате (символы; значение обрезается)
     sqlweb_cell_limit: int = _get_int("SQLWEB_CELL_LIMIT", 24)
+
+    # --- Sql-web-client: LLM-помощники (каждая функция отключается отдельно) --
+    # 1) LLM-разбор естественных фраз вошедшего администратора: бот переводит
+    #    фразу («покажи таблицы базы resonator») в команду режима «sql …».
+    #    Работает только при активной сессии SQL-режима, когда детерминированный
+    #    парсер не распознал сообщение. Требует LLM_ENABLED=true.
+    #    Выключить: SQLWEB_LLM_ENABLED=false
+    sqlweb_llm_enabled: bool = _get("SQLWEB_LLM_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    # 2) LLM сама пишет SQL по описанию: команда `sql ai <фраза>`. SELECT
+    #    выполняется сразу, изменяющие операторы — как обычно, после
+    #    подтверждения «да». Выключить: SQLWEB_LLM_SQL=false
+    sqlweb_llm_sql: bool = _get("SQLWEB_LLM_SQL", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Сколько имен таблиц отдавать LLM в контекст схемы (защита от больших БД)
+    sqlweb_llm_max_tables: int = _get_int("SQLWEB_LLM_MAX_TABLES", 40)
+    # Для скольких упомянутых во фразе таблиц запрашивать колонки/PK
+    sqlweb_llm_schema_limit: int = _get_int("SQLWEB_LLM_SCHEMA_LIMIT", 3)
+
+    # --- Sql-web-client: большие выборки SELECT -> PDF ------------------------
+    # Когда результат запроса не меньше SQLWEB_PDF_ROWS_MIN строк, полный
+    # результат уходит в чат PDF-файлом (в чате остаётся превью первых строк).
+    # Выключить: SQLWEB_QUERY_PDF=false
+    sqlweb_query_pdf: bool = _get("SQLWEB_QUERY_PDF", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Порог строк результата, начиная с которого результат уходит в PDF
+    sqlweb_pdf_rows_min: int = _get_int("SQLWEB_PDF_ROWS_MIN", 50)
 
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат

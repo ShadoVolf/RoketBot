@@ -87,3 +87,98 @@ REST API как клиент (JWT-логин сервисной учёткой, 
    `SQLWEB_LOGIN`, `SQLWEB_PASSWORD`; при необходимости
    `SQLWEB_ADMIN_PASSWORD` и `SQLWEB_DEFAULT_CONNECTION_ID`.
 3. Перезапустить бота; в чате: `sql help` -> `sql вход <логин> <пароль>`.
+
+---
+
+## Этап 11 (итерация 4): все настройки в веб-консоли, дефолты D-0215/admin/admin, сверка с сервером
+
+Задача: вынести ВСЕ настройки режима в веб-интерфейс RocketBot Console,
+задать настройки по умолчанию (IP/хост `D-0215`, логин `admin`, пароль
+`admin` — начальный администратор, который сервер Sql-web-client создаёт
+сам при первом старте) и повторно сверить работу клиента с REST API
+сервера `feat/table-designer`.
+
+## Статус: выполнено полностью
+
+## Шаги
+
+- [x] **1. Сверка контрактов с сервером** (маршруты и модели
+  `backend/app/{main,api/{auth,connections,tables,queries},models/{auth,tables,queries},services/query_safety}.py`):
+  - auth: `POST /api/auth/login {login,password}` -> `{access_token,
+    refresh_token, token_type, expires_in, user}` — совпадает с клиентом;
+    refresh/logout `{refresh_token}` — совпадает;
+  - connections: список/карточка/`test`/`databases`/`tables` — совпадают;
+  - tables: `GET .../structure` (columns/PK/indexes/DDL),
+    `POST .../rows` (TableReadRequest), `POST .../changes`,
+    `POST .../export/{csv|xlsx}` — совпадают;
+  - queries: `GET /api/queries/limits`, `POST .../query`,
+    `POST .../script` — совпадают; health `{status,app,version,app_env,
+    uptime_seconds}` — совпадает.
+- [x] **2. Найденные расхождения устранены**:
+  - `sqlweb_client.rows`: `page_size` зажимается в 1..500 — у
+    `TableReadRequest` сервера стоит `le=500`, иначе HTTP 422;
+  - `sqlweb_service.op_query`: читающий SELECT при включённом PDF
+    получает `limit = max_rows` сервера (из `GET /api/queries/limits`,
+    кэш 5 минут) — раньше результат обрезался `default_limit` сервера
+    (500 строк) и полный результат не попадал в PDF; лимит вне
+    1..max_rows сервер отклоняет (HTTP 400 `max_rows_exceeded`);
+  - `webapp.put_settings`: после сохранения настроек вызывается
+    `sqlweb_service.drop_client()` + `reset_limits_cache()` — новая
+    учётка/адрес подхватываются без перезапуска (как и было заявлено
+    в docs/technical.md, но ранее не выполнялось).
+- [x] **3. Дефолты задания** (`config.py`, `webapp.py`, `.env.example`):
+  - `SQLWEB_BASE_URL = http://D-0215:8000` (D-0215 — хост сервера,
+    8000 — стандартный порт Sql-web-client из config.ini);
+  - `SQLWEB_LOGIN = admin`, `SQLWEB_PASSWORD = admin` (bootstrap_admin
+    сервера: `admin_initial_password = "admin"`);
+  - пустые значения в .env дефолт НЕ отключают; режим целиком
+    выключается `SQLWEB_ENABLED=false`.
+- [x] **4. Все настройки в веб-интерфейсе** (`static/app.js`,
+  `static/index.html`, бэкенд-ключи уже были в `SETTING_KEYS`):
+  - новый раздел «SQL-режим: сервер Sql-web-client» — SQLWEB_ENABLED,
+    SQLWEB_BASE_URL, SQLWEB_LOGIN, SQLWEB_PASSWORD (секрет),
+    SQLWEB_ADMIN_PASSWORD (секрет), SQLWEB_SESSION_HOURS,
+    SQLWEB_DEFAULT_CONNECTION_ID, SQLWEB_TIMEOUT, SQLWEB_VERIFY_SSL,
+    SQLWEB_CA_BUNDLE;
+  - новый раздел «SQL-режим: вывод в чате» — SQLWEB_PAGE_SIZE,
+    SQLWEB_MAX_ROWS_IN_CHAT, SQLWEB_CELL_LIMIT;
+  - новый раздел «SQL-режим: LLM-помощники и PDF» — SQLWEB_LLM_ENABLED,
+    SQLWEB_LLM_SQL, SQLWEB_LLM_MAX_TABLES, SQLWEB_LLM_SCHEMA_LIMIT,
+    SQLWEB_QUERY_PDF, SQLWEB_PDF_ROWS_MIN;
+  - дополнены существующие разделы: БД — 5 имён таблиц (DB_PSIDATA_TABLE,
+    DB_PSIDATA_TEMP_TABLE, DB_SPC_MAP_TABLE, DB_PSIDATA_MAP_TABLE,
+    DB_PROTOCOL_HEADER_TABLE), LLM — LLM_TIMEOUT / LLM_TEMPERATURE /
+    LLM_MAX_TOKENS.
+- [x] **5. Кнопка «Проверить SQL-сервер»** (`webapp.py` endpoint
+  `POST /api/settings/test-sqlweb`): GET /api/health -> вход сервисной
+  учёткой -> список подключений -> мягкий logout; в отчёте версия
+  сервера, роль бота, число подключений; значения берутся из формы
+  консоли или .env (пароль из формы или сохранённый/дефолт).
+- [x] **6. Автотесты** (`tests_sqlweb.py`, секция [5]): page_size->500,
+  SELECT с limit=5000 при PDF, UPDATE без limit, SELECT без limit при
+  выключенном PDF, кэш лимитов, ENV_DEFAULTS (D-0215/admin/admin),
+  вход в консоль (env-режим) и test-sqlweb (успех + недоступный сервер);
+  все наборы (tests_sqlweb, tests_sqlweb_llm, tests_multi_msk,
+  tests_spec_loadtype) проходят.
+- [x] **7. Документация**: README (дефолты + веб-консоль + кнопка),
+  docs/technical.md (дефолты, endpoint test-sqlweb, таблица настроек),
+  docs/user_guide.md (раздел «Настройки»), .env.example.
+
+## Сверка «клиент -> сервер» (итог)
+
+| Клиент (RoketBot) | Сервер (Sql-web-client feat/table-designer) | Статус |
+| --- | --- | --- |
+| POST /api/auth/login {login,password} | LoginRequest -> TokenPairResponse (+user) | совпадает |
+| POST /api/auth/refresh / logout {refresh_token} | RefreshRequest | совпадает |
+| GET /api/auth/me | MeResponse {id,login,role} | совпадает |
+| GET /api/health | {status,app,version,app_env,uptime_seconds} | совпадает |
+| GET /api/queries/limits | QueryLimitsResponse | совпадает (+кэш 5 мин) |
+| GET /api/connections[/{id}] | ConnectionResponse (+latest_status) | совпадает |
+| POST /api/connections/{id}/test | TestConnectionResponse | совпадает |
+| GET .../databases, .../tables?database= | list[str], TableItemResponse | совпадает |
+| GET .../structure?table=&database= | TableStructureResponse (columns/PK/indexes/ddl) | совпадает |
+| POST .../rows (TableReadRequest) | page_size le=500 -> зажат в клиенте | исправлено |
+| POST .../changes (updates/inserts/deletes) | TableChangeResponse | совпадает |
+| POST .../query (limit/timeout_ms/confirm_no_where) | QueryExecuteResponse; limit в 1..max_rows | limit=max_rows при PDF |
+| POST .../script (stop_on_error, confirm_no_where) | ScriptExecuteResponse | совпадает |
+| POST .../export/{csv,xlsx} (TableExportRequest) | байтовый ответ | совпадает |

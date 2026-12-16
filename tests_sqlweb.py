@@ -84,6 +84,7 @@ _STATE = {
     "login_calls": 0,
     "refresh_calls": 0,
     "queries": [],         # выполненные SQL
+    "query_bodies": [],    # полные тела POST .../query (для проверки limit)
     "changes": [],         # применённые изменения
     "export_calls": 0,
 }
@@ -261,6 +262,7 @@ class _Stub(BaseHTTPRequestHandler):
                 return
             if action == "query":
                 _STATE["queries"].append(body.get("sql"))
+                _STATE["query_bodies"].append(body)
                 sql = str(body.get("sql") or "")
                 if sql.upper().startswith("SELECT"):
                     self._reply(200, {
@@ -429,6 +431,10 @@ def test_parser() -> None:
         ("sql фигня", "help", {}),
         ("sql вход admin s3cret", "login",
          {"login": "admin", "password": "s3cret"}),
+        ('sql вход "Прокофьев Д.В." s3cret', "login",
+         {"login": "Прокофьев Д.В.", "password": "s3cret"}),
+        ("sql вход 'Прокофьев Д.В.' s3cret with spaces", "login",
+         {"login": "Прокофьев Д.В.", "password": "s3cret with spaces"}),
         ("sql вход admin", "login", {"login": "admin", "password": ""}),
         ("sql выход", "logout", {}),
         ("sql кто", "who", {}),
@@ -494,6 +500,10 @@ def test_parser() -> None:
     check("маска: пароль с пробелами",
           mask_password("sql вход admin s3cret 45") == "sql вход admin ***",
           mask_password("sql вход admin s3cret 45"))
+    check("маска: логин с пробелами сохраняется целиком",
+          mask_password('sql вход "Прокофьев Д.В." s3cret') ==
+          'sql вход "Прокофьев Д.В." ***',
+          mask_password('sql вход "Прокофьев Д.В." s3cret'))
     check("маска: без пароля не меняется",
           mask_password("sql вход admin") == "sql вход admin")
     check("маска: чужой текст не меняется",
@@ -788,6 +798,94 @@ def test_handlers() -> None:
           str(fake.sent))
 
 
+def test_pdf_limit_and_console() -> None:
+    """Согласованность с сервером: лимиты SELECT/PDF, дефолты и test-sqlweb."""
+    print("[5] PDF-лимит, дефолты D-0215/admin и веб-консоль")
+    import sqlweb_service as S
+    from sqlweb_client import SqlWebClient
+
+    S._sessions.clear()
+    S._limits_cache = (0.0, {})
+    with mock.patch("auth_service.authenticate_admin",
+                    return_value={"ok": True, "mode": "db", "username": "chief",
+                                  "role": "Администратор"}):
+        res = S.op_login("u5", "op", "chief", "good")
+    check("вход u5 в SQL-режим", res["ok"], str(res))
+    S._client = SqlWebClient(f"http://127.0.0.1:{_PORT}", "rocketbot", "svc-pass")
+
+    # page_size зажимается до максимума сервера (TableReadRequest: le=500)
+    page = S._client.rows(1, "users", page_size=1000)
+    check("page_size зажат до 500",
+          int(page.get("page_size") or 0) == 500, str(page.get("page_size")))
+
+    # SELECT при включённом PDF: limit = max_rows сервера (в заглушке 5000);
+    # больше сервера передать нельзя — отклонит (HTTP 400 max_rows_exceeded)
+    res = S.op_query("u5", 1, "SELECT * FROM users")
+    check("SELECT выполнен", res["ok"], str(res.get("msg"))[:120])
+    sel = [b for b in _STATE["query_bodies"]
+           if str(b.get("sql") or "").upper().startswith("SELECT")]
+    check("SELECT: limit=max_rows сервера (5000)",
+          bool(sel) and int(sel[-1].get("limit") or 0) == 5000,
+          str(sel[-1] if sel else None))
+    check("кэш лимитов заполнен", S.server_limits().get("max_rows") == 5000,
+          str(S.server_limits()))
+
+    # UPDATE: лимит не передаётся (результат — счётчик, не выборка);
+    # confirmed=True — как после подтверждения «да» в чате
+    res = S.op_query("u5", 1, "UPDATE users SET age=1 WHERE id=1",
+                     confirmed=True)
+    check("UPDATE выполнен", res["ok"], str(res.get("msg"))[:120])
+    upd = [b for b in _STATE["query_bodies"]
+           if str(b.get("sql") or "").upper().startswith("UPDATE")]
+    check("UPDATE: без limit", bool(upd) and "limit" not in upd[-1],
+          str(upd[-1] if upd else None))
+
+    # PDF выключен — обычное поведение чата: SELECT без limit
+    with mock.patch.object(S, "_pdf_enabled", lambda: False):
+        S.op_query("u5", 1, "SELECT * FROM users")
+        sel2 = [b for b in _STATE["query_bodies"]
+                if str(b.get("sql") or "").upper().startswith("SELECT")]
+        check("PDF выключен: SELECT без limit",
+              bool(sel2) and "limit" not in sel2[-1],
+              str(sel2[-1] if sel2 else None))
+
+    # --- веб-консоль: дефолты SQLWEB_* (задание: D-0215, admin/admin) ------
+    import webapp
+    check("ENV_DEFAULTS: SQLWEB_BASE_URL=http://D-0215:8000",
+          webapp.ENV_DEFAULTS.get("SQLWEB_BASE_URL") == "http://D-0215:8000",
+          str(webapp.ENV_DEFAULTS.get("SQLWEB_BASE_URL")))
+    check("ENV_DEFAULTS: SQLWEB_LOGIN=admin",
+          webapp.ENV_DEFAULTS.get("SQLWEB_LOGIN") == "admin")
+    check("ENV_DEFAULTS: SQLWEB_PASSWORD=admin",
+          webapp.ENV_DEFAULTS.get("SQLWEB_PASSWORD") == "admin")
+
+    # --- endpoint POST /api/settings/test-sqlweb ---------------------------
+    os.environ["WEB_UI_PASSWORD"] = "web-pass"
+    from fastapi.testclient import TestClient
+    import bot_manager
+    with TestClient(webapp.create_app(bot_manager.BotManager())) as tc:
+        r = tc.post("/api/auth/login",
+                    json={"username": "", "password": "web-pass"})
+        check("вход в веб-консоль (env-режим)", r.status_code == 200,
+              r.text[:140])
+        r = tc.post("/api/settings/test-sqlweb", json={"values": {
+            "SQLWEB_BASE_URL": f"http://127.0.0.1:{_PORT}",
+            "SQLWEB_LOGIN": "rocketbot", "SQLWEB_PASSWORD": "svc-pass"}})
+        data = r.json() if r.status_code == 200 else {}
+        check("test-sqlweb: ok", r.status_code == 200 and data.get("ok"),
+              str(data)[:200])
+        info = str(data.get("info") or "")
+        check("test-sqlweb: версия и подключения в отчёте",
+              "1.9.9" in info and "подключений: 2" in info, info)
+        r = tc.post("/api/settings/test-sqlweb", json={"values": {
+            "SQLWEB_BASE_URL": "http://127.0.0.1:1",
+            "SQLWEB_LOGIN": "rocketbot", "SQLWEB_PASSWORD": "svc-pass"}})
+        data = r.json() if r.status_code == 200 else {}
+        check("test-sqlweb: недоступный сервер -> ok=false",
+              r.status_code == 200 and data.get("ok") is False,
+              str(data)[:200])
+
+
 def main() -> int:
     server = _start_stub()
     print(f"Заглушка Sql-web-client: http://127.0.0.1:{_PORT} (pid-порт)")
@@ -796,6 +894,7 @@ def main() -> int:
         test_parser()
         test_service()
         test_handlers()
+        test_pdf_limit_and_console()
     except Exception:
         traceback.print_exc()
         _FAILS.append("необработанное исключение")
