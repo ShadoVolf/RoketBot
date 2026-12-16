@@ -685,6 +685,18 @@ _SQLWEB_CMDS = {
     "экспорт": "export", "выгрузить": "export", "export": "export",
     "ai": "nl_sql", "ии": "nl_sql", "llm": "nl_sql", "нл": "nl_sql",
     "напиши": "nl_sql",
+    # сценарии: именованные SQL-шаблоны с параметрами
+    "сценарий": "scenario", "сценарии": "scenario", "сцен": "scenario",
+    "scenario": "scenario", "запросы": "scenario",
+    # графики по данным SELECT
+    "график": "chart", "построй": "chart", "chart": "chart",
+    "plot": "chart",
+    "гистограмма": "chart_hist", "гистаграмма": "chart_hist",
+    "hist": "chart_hist", "histogram": "chart_hist",
+    "плотность": "chart_density", "kde": "chart_density",
+    "density": "chart_density", "распределение": "chart_density",
+    # статистика по данным SELECT
+    "статистика": "chart_stats", "stats": "chart_stats",
 }
 
 
@@ -726,6 +738,147 @@ def _sqlweb_sort(rest: str) -> tuple[Optional[list[dict]], str]:
     return spec, cleaned.strip()
 
 
+# --- сценарии: грамматика ---------------------------------------------
+# `sql сценарий создать <имя> <SQL>` / `sql сценарий удалить <имя>` /
+# `sql сценарий показать <имя>` / `sql сценарии` / `sql сценарий <имя> [значения]`
+_SCENARIO_CREATE_RE = re.compile(
+    r"^(?:создать|сохранить|create|new|add|обновить|update)\s+(.+)$",
+    re.I | re.S)
+_SCENARIO_DEL_RE = re.compile(
+    r"^(?:удалить|delete|del|rm)\s+(.+)$", re.I | re.S)
+_SCENARIO_SHOW_RE = re.compile(
+    r"^(?:показать|покажи|смотреть|show|info)\s+(.+)$", re.I | re.S)
+_SCENARIO_RUN_RE = re.compile(
+    r"^(?:запустить|запуск|выполнить|run|exec)\s+(.+)$", re.I | re.S)
+
+
+def _parse_sqlweb_scenario(body: str) -> dict:
+    """Разбор `sql сценарий …` (cmd=scenario).
+
+    Подкоманды: создать/удалить/показать/запустить; пустое тело или
+    «список» — список сценариев; иначе первый токен — имя сценария,
+    остаток — значения его параметров.
+    """
+    body = (body or "").strip()
+    if not body or body.lower() in ("список", "list"):
+        return {"intent": "sqlweb", "params": {"cmd": "scenario_list"}}
+
+    m = _SCENARIO_CREATE_RE.match(body)
+    if m:
+        name, sql = _sqlweb_table_token(m.group(1))
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_create", "name": name,
+            "sql": (sql or "").strip()}}
+
+    m = _SCENARIO_DEL_RE.match(body)
+    if m:
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_delete", "name": m.group(1).strip()}}
+
+    m = _SCENARIO_SHOW_RE.match(body)
+    if m:
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_show", "name": m.group(1).strip()}}
+
+    m = _SCENARIO_RUN_RE.match(body)
+    if m:
+        name, args = _sqlweb_table_token(m.group(1))
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_run", "name": name, "args": args.strip()}}
+
+    # `sql сценарий <имя> [значения…]` — запуск сохранённого сценария
+    name, args = _sqlweb_table_token(body)
+    return {"intent": "sqlweb", "params": {
+        "cmd": "scenario_run", "name": name, "args": args.strip()}}
+
+
+# --- графики/статистика: грамматика ------------------------------------
+# Общий вид:
+#   sql график [N] [сценарий <имя> [значения…] | <SQL>] [x <колонка>] [y <колонка>] [база <имя>]
+#   sql гистограмма … [корзин <n>]
+#   sql плотность …
+#   sql статистика … [по <колонке>]
+_CHART_SCEN_RE = re.compile(
+    r"\b(?:сценарий|сценария|сценарием|scenario)\s+([^\s;,]+)", re.I)
+_CHART_X_RE = re.compile(
+    r"(?:^|\s)(?:x|х|по\s+оси\s+x)\s*[=:]\s*(\S+)", re.I)
+_CHART_Y_RE = re.compile(
+    r"(?:^|\s)(?:y|у|по\s+оси\s+y)\s*[=:]\s*(\S+)", re.I)
+_CHART_COL_RE = re.compile(r"\b(?:по|колонк\w*|column|col)\s+([^\s;,]+)",
+                           re.I)
+_CHART_BINS_RE = re.compile(
+    r"\b(?:корзин|бинов|bins|bin)\s*[=: ]\s*(\d{1,3})", re.I)
+_CHART_DB_RE = re.compile(r"\b(?:база|бд|database|db)\s+(\S+)", re.I)
+
+
+def _parse_sqlweb_chart(cmd: str, body: str) -> dict:
+    """Разбор `sql график|гистограмма|плотность|статистика …`."""
+    p: dict = {"cmd": cmd}
+    body = (body or "").strip()
+
+    # номер подключения в начале: «sql график 1 SELECT …» / «… 1 сценарий x»
+    nm = _SQL_NUM_RE.match(body)
+    if nm:
+        p["num"] = int(nm.group(1))
+        body = nm.group(2)
+
+    # база данных
+    dm = _CHART_DB_RE.search(body)
+    if dm:
+        p["database"] = dm.group(1).strip("`\"'")
+        body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+
+    # параметры-колонки
+    if cmd == "chart":
+        xm = _CHART_X_RE.search(body)
+        if xm:
+            p["x"] = xm.group(1).strip("`\"'")
+            body = (body[:xm.start()] + " " + body[xm.end():]).strip()
+        ym = _CHART_Y_RE.search(body)
+        if ym:
+            p["y"] = ym.group(1).strip("`\"'")
+            body = (body[:ym.start()] + " " + body[ym.end():]).strip()
+    if cmd in ("chart_hist", "chart_density"):
+        # «по <колонка>» = выбор колонки для гистограммы/плотности
+        ym = _CHART_Y_RE.search(body)
+        if ym:
+            p["y"] = ym.group(1).strip("`\"'")
+            body = (body[:ym.start()] + " " + body[ym.end():]).strip()
+        cm = _CHART_COL_RE.search(body)
+        if cm:
+            p.setdefault("y", cm.group(1).strip("`\"'"))
+            body = (body[:cm.start()] + " " + body[cm.end():]).strip()
+    if cmd == "chart_stats":
+        cm = _CHART_COL_RE.search(body)
+        if cm:
+            p["column"] = cm.group(1).strip("`\"'")
+            body = (body[:cm.start()] + " " + body[cm.end():]).strip()
+    if cmd == "chart_hist":
+        bm = _CHART_BINS_RE.search(body)
+        if bm:
+            p["bins"] = int(bm.group(1))
+            body = (body[:bm.start()] + " " + body[bm.end():]).strip()
+
+    # сценарий-источник данных
+    sm = _CHART_SCEN_RE.search(body)
+    if sm:
+        p["scenario"] = sm.group(1).strip("`\"'")
+        after = body[sm.end():].strip()
+        if after:
+            p["args"] = after
+        body = (body[:sm.start()]).strip()
+
+    body = body.strip()
+    if not p.get("scenario"):
+        # остальное — SQL (SELECT) или пусто (подсказка)
+        p["sql"] = body
+    elif body:
+        # текст между командой и «сценарий» — мусор; SQL со сценарием
+        # одновременно не задаём
+        p.pop("sql", None)
+    return {"intent": "sqlweb", "params": p}
+
+
 def parse_sqlweb(text: str) -> Optional[dict]:
     """Команды режима SQL-сервера (префикс «sql …») -> intent 'sqlweb'.
 
@@ -763,6 +916,15 @@ def parse_sqlweb(text: str) -> Optional[dict]:
         # фраза может начинаться с числа («10 последних строк …»).
         p["phrase"] = body.strip()
         return {"intent": "sqlweb", "params": p}
+
+    # --- сценарии: `sql сценарий создать|удалить|показать|<имя> [параметры]`
+    if cmd == "scenario":
+        return _parse_sqlweb_scenario(body)
+
+    # --- графики/гистограммы/плотность/статистика: разбор ДО номера,
+    # потому что SQL или имя сценария может начинаться с цифры
+    if cmd in ("chart", "chart_hist", "chart_density", "chart_stats"):
+        return _parse_sqlweb_chart(cmd, body)
 
     if cmd == "login":
         # Логин в кавычках может содержать пробелы; пароль — остаток строки

@@ -201,6 +201,19 @@ class Settings:
     # Порог строк результата, начиная с которого результат уходит в PDF
     sqlweb_pdf_rows_min: int = _get_int("SQLWEB_PDF_ROWS_MIN", 50)
 
+    # --- Sql-web-client: сценарии, графики, статистика -----------------------
+    # Именованные SQL-шаблоны с параметрами (`sql сценарий …`), графики /
+    # гистограммы / плотность распределения и статистика по данным SELECT
+    # (`sql график|гистограмма|плотность|статистика …`). Значения параметров
+    # подставляются и экранируются на стороне бота.
+    # Выключить всё сразу: SQLWEB_SCENARIOS_ENABLED=false
+    sqlweb_scenarios_enabled: bool = _get(
+        "SQLWEB_SCENARIOS_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Файл хранилища сценариев (JSON; по умолчанию
+    # data/sqlweb_scenarios.json рядом с main.py / .exe)
+    sqlweb_scenarios_file: str = _get("SQLWEB_SCENARIOS_FILE")
+
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат
     # к папке reports рядом с main.py / .exe, а не к cwd процесса.

@@ -83,6 +83,8 @@ _ALLOWED_CMDS = frozenset({
     "server", "connections", "databases", "tables", "structure", "rows",
     "next", "prev", "search", "query", "script", "insert", "update",
     "delete", "truncate", "drop", "export",
+    "scenario_list", "scenario_show", "scenario_create", "scenario_delete",
+    "scenario_run", "chart", "chart_hist", "chart_density", "chart_stats",
 })
 
 # белые списки параметров команд (всё прочее модель присылает зря)
@@ -105,6 +107,19 @@ _PARAM_ALLOW: dict[str, frozenset] = {
     "truncate": frozenset({"num", "table"}),
     "drop": frozenset({"num", "table"}),
     "export": frozenset({"num", "table", "fmt", "search"}),
+    "scenario_list": frozenset(),
+    "scenario_show": frozenset({"name"}),
+    "scenario_create": frozenset({"name", "sql"}),
+    "scenario_delete": frozenset({"name"}),
+    "scenario_run": frozenset({"name", "args"}),
+    "chart": frozenset({"num", "sql", "scenario", "args", "x", "y",
+                        "database"}),
+    "chart_hist": frozenset({"num", "sql", "scenario", "args", "y", "bins",
+                             "database"}),
+    "chart_density": frozenset({"num", "sql", "scenario", "args", "y",
+                                "database"}),
+    "chart_stats": frozenset({"num", "sql", "scenario", "args", "column",
+                              "database"}),
 }
 
 # обязательный параметр каждой команды (нет — модель ошиблась, разбираем None)
@@ -120,9 +135,17 @@ _REQUIRED_PARAM: dict[str, tuple] = {
     "truncate": ("table",),
     "drop": ("table",),
     "export": ("table",),
+    "scenario_show": ("name",),
+    "scenario_create": ("name", "sql"),
+    "scenario_delete": ("name",),
+    "scenario_run": ("name",),
+    "chart": ("sql", "scenario"),
+    "chart_hist": ("sql", "scenario"),
+    "chart_density": ("sql", "scenario"),
+    "chart_stats": ("sql", "scenario"),
 }
 
-_INT_PARAMS = frozenset({"num", "page", "page_size"})
+_INT_PARAMS = frozenset({"num", "page", "page_size", "bins"})
 
 _COMMAND_PROMPT = """Ты — парсер команд режима SQL-сервера ассистента.
 Пользователь вошёл в режим SQL и пишет фразу на естественном языке.
@@ -145,6 +168,15 @@ _COMMAND_PROMPT = """Ты — парсер команд режима SQL-сер�
   truncate {table} — опустошить таблицу
   drop {table} — удалить таблицу целиком
   export {table, fmt, search} — выгрузить таблицу в файл (fmt: "xlsx"/"csv")
+  scenario_list — список сохранённых SQL-сценариев
+  scenario_show {name} — показать SQL и параметры сценария
+  scenario_create {name, sql} — сохранить SQL-сценарий (sql — дословный SQL пользователя, может содержать :параметры)
+  scenario_delete {name} — удалить сценарий
+  scenario_run {name, args} — запустить сценарий; args — значения его параметров ("имя=значение" или по порядку)
+  chart {sql|scenario, args, x, y, database} — линейный график по данным SELECT (x/y — имена колонок осей)
+  chart_hist {sql|scenario, args, y, bins} — гистограмма колонки (bins — число корзин)
+  chart_density {sql|scenario, args, y} — плотность распределения колонки
+  chart_stats {sql|scenario, args, column} — статистика по данным SELECT (column — одна колонка, иначе все числовые)
 Правила:
   * Отвечай ТОЛЬКО JSON, без пояснений и без markdown-блока.
   * Если фраза не про базы данных, таблицы или SQL — ответь {"cmd": "unknown"}.
@@ -158,6 +190,10 @@ _COMMAND_PROMPT = """Ты — парсер команд режима SQL-сер�
   «дальше» -> {"cmd": "next"}
   «выгрузи csv users с текстом ван» -> {"cmd": "export", "table": "users", "fmt": "csv", "search": "ван"}
   «select id from users where age > 30» -> {"cmd": "query", "sql": "select id from users where age > 30"}
+  «какие сценарии есть» -> {"cmd": "scenario_list"}
+  «запусти сценарий psidata_msk со значением 26-6537» -> {"cmd": "scenario_run", "name": "psidata_msk", "args": "26-6537"}
+  «построй график по сценарию psidata_msk 26-6537» -> {"cmd": "chart", "scenario": "psidata_msk", "args": "26-6537"}
+  «гистограмма age из select age from users» -> {"cmd": "chart_hist", "sql": "select age from users", "y": "age"}
   «что на обед» -> {"cmd": "unknown"}"""
 
 

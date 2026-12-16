@@ -54,7 +54,12 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `sql help` — режим SQL-сервера (Sql-web-client): подключения, таблицы,
     данные, SQL, экспорт. Вход `sql вход <логин> <пароль>` — только роль «Администратор»
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его
-    (SELECT сразу, изменения — после подтверждения; SQLWEB_LLM_SQL)
+    (SELECT сразу, изменения — после подтверждения; SQLWEB_LLM_SQL);
+    после выполнения бот предложит сохранить SQL как сценарий
+  • `sql сценарии` — сохранённые SQL-шаблоны с параметрами (`:имя`):
+    создать/запустить/удалить, например `sql сценарий psidata_msk 26-6537`
+  • `sql график|гистограмма|плотность|статистика <SELECT или сценарий>` —
+    визуализация и расчёты по данным запроса (PNG в чат)
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -239,6 +244,16 @@ class CommandHandler:
         if pend.get("kind") == "sql_confirm":
             # подтверждение операции SQL-режима: «да» / «нет» / «отмена»
             return self._consume_sql_confirm(room_id, pend, low)
+        if pend.get("kind") == "sql_save_scenario":
+            # новая команда `sql …` отменяет диалог сохранения и выполняется
+            # как обычно; всё остальное трактуется как имя сценария
+            if re.match(r"^(?:sql|скл)\s", (text or "").strip(), re.I):
+                del self._pending[room_id]
+                self.client.send_message(
+                    room_id, "Диалог сохранения сценария закрыт "
+                    "(пришла новая команда).")
+                return False
+            return self._consume_sql_save_scenario(room_id, pend, text)
         m = re.fullmatch(r"\d{1,3}", low)
         if not m:
             # не цифра — новая команда в момент активного выбора:
@@ -833,6 +848,53 @@ class CommandHandler:
         self._last_engagement = {"intent": "sqlweb.confirm", "success": False}
         return True
 
+    def _consume_sql_save_scenario(self, room_id: str, pend: dict,
+                                   text: str) -> bool:
+        """Ответ на предложение сохранить SQL как сценарий.
+
+        Пользователь отвечает именем сценария (сохранить) или
+        «нет»/«отмена» (не сохранять). Некорректное имя — переспрос.
+        """
+        import sqlweb_scenarios
+
+        p = pend.get("params") or {}
+        payload = p.get("payload") or {}
+        low = (text or "").strip().lower()
+        if low in ("нет", "no", "n", "не", "отмена", "cancel", "стоп", "0"):
+            del self._pending[room_id]
+            self.client.send_message(
+                room_id, "SQL не сохранён. Сохранить позже: "
+                "`sql сценарий создать <имя> <SQL>`.")
+            self._last_engagement = {"intent": "sqlweb.save_scenario",
+                                      "success": True}
+            return True
+        name = (text or "").strip().strip("`\"'")
+        err = sqlweb_scenarios.validate_name(name)
+        if err:
+            self.client.send_message(room_id, err + " Попробуйте ещё раз "
+                                     "или ответьте «нет».")
+            self._last_engagement = {"intent": "sqlweb.save_scenario",
+                                      "success": False}
+            return True
+        del self._pending[room_id]
+        try:
+            res = sqlweb_service.op_scenario_create(
+                p.get("user_id"), name,
+                str(payload.get("sql") or ""),
+                database=str(payload.get("database") or ""))
+        except SqlWebError as e:
+            res = {"ok": False, "msg": f"[ERR] {e}"}
+        except Exception as e:                       # noqa: BLE001
+            log.exception("SQL-режим: сохранение сценария")
+            res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+        phrase = str(payload.get("phrase") or "").strip()
+        if res.get("ok") and phrase:
+            res["msg"] += (f"\nФраза-источник: «{phrase[:200]}».")
+        self.client.send_long(room_id, res.get("msg") or "")
+        self._last_engagement = {"intent": "sqlweb.save_scenario",
+                                  "success": bool(res.get("ok"))}
+        return True
+
     def _do_sqlweb(self, inc: Incoming, params: dict) -> None:
         """Режим SQL-сервера: команды с префиксом `sql …`.
 
@@ -887,10 +949,27 @@ class CommandHandler:
                 os.remove(file_path)
             except OSError:
                 pass
-            return
-        msg = res.get("msg") or ""
-        if msg:
-            self.client.send_long(room_id, msg)
+        else:
+            msg = res.get("msg") or ""
+            if msg:
+                self.client.send_long(room_id, msg)
+        # после `sql ai`: предложить сохранить сгенерированный SQL
+        # как сценарий (файл/текст выше уже отправлены)
+        save = res.get("save_scenario")
+        if save:
+            self._pending[room_id] = {
+                "kind": "sql_save_scenario",
+                "options": [],
+                "params": {"user_id": user_id, "payload": save},
+            }
+            params_str = ", ".join(p["name"] for p in save.get("params")
+                                   or []) or "нет"
+            self.client.send_message(
+                room_id,
+                "Сохранить этот SQL как сценарий для повторного запуска?\n"
+                "Ответьте именем сценария (например `psidata_msk`), "
+                "`нет` — не сохранять.\n"
+                f"Параметры в SQL: {params_str}.")
 
     @staticmethod
     def _sqlweb_dispatch(user_id, cmd: str, params: dict) -> dict:
@@ -938,6 +1017,34 @@ class CommandHandler:
             return S.op_script(user_id, num, str(params.get("sql") or ""))
         if cmd == "nl_sql":
             return S.op_ai_sql(user_id, num, str(params.get("phrase") or ""))
+        # --- сценарии: именованные SQL-шаблоны с параметрами
+        if cmd == "scenario_list":
+            return S.op_scenario_list(user_id)
+        if cmd == "scenario_create":
+            return S.op_scenario_create(
+                user_id, str(params.get("name") or ""),
+                str(params.get("sql") or ""),
+                database=str(params.get("database") or ""))
+        if cmd == "scenario_show":
+            return S.op_scenario_show(user_id,
+                                      str(params.get("name") or ""))
+        if cmd == "scenario_delete":
+            return S.op_scenario_delete(user_id,
+                                        str(params.get("name") or ""))
+        if cmd == "scenario_run":
+            return S.op_scenario_run(user_id,
+                                     str(params.get("name") or ""),
+                                     args=str(params.get("args") or ""),
+                                     num=num)
+        # --- графики/гистограммы/плотность/статистика по данным
+        if cmd == "chart":
+            return S.op_chart(user_id, num, "line", params)
+        if cmd == "chart_hist":
+            return S.op_chart(user_id, num, "hist", params)
+        if cmd == "chart_density":
+            return S.op_chart(user_id, num, "density", params)
+        if cmd == "chart_stats":
+            return S.op_stats(user_id, num, params)
         if cmd == "insert":
             return S.op_insert(user_id, num,
                                table=str(params.get("table") or ""),
