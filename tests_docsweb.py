@@ -481,6 +481,16 @@ def test_parser() -> None:
         ("док help", {"cmd": "help"}),
         ("док вход admin pass", {"cmd": "login", "login": "admin",
                                  "password": "pass"}),
+        # логин с пробелами — обязательно в кавычках
+        ("док вход \"Ghjrjamtd Д.В.\" пароль",
+         {"cmd": "login", "login": "Ghjrjamtd Д.В.", "password": "пароль"}),
+        ("док вход 'Ghjrjamtd Д.В.' пароль",
+         {"cmd": "login", "login": "Ghjrjamtd Д.В.", "password": "пароль"}),
+        ("док вход «Ghjrjamtd Д.В.» пароль",
+         {"cmd": "login", "login": "Ghjrjamtd Д.В.", "password": "пароль"}),
+        ("док вход \"Ghjrjamtd Д.В.\" пароль с пробелами",
+         {"cmd": "login", "login": "Ghjrjamtd Д.В.",
+          "password": "пароль с пробелами"}),
         ("док выход", {"cmd": "logout"}),
         ("док сервер", {"cmd": "server"}),
         ("док программы", {"cmd": "programs", "search": ""}),
@@ -536,6 +546,12 @@ def test_parser() -> None:
     masked = mask_docsweb_password("док вход admin supersecret")
     check("маскирование пароля «док вход»", masked == "док вход admin ***",
           masked)
+    masked = mask_docsweb_password('док вход "Ghjrjamtd Д.В." supersecret')
+    check("маскирование: логин в кавычках не тронут",
+          masked == 'док вход "Ghjrjamtd Д.В." ***', masked)
+    masked = mask_docsweb_password("док вход «Ghjrjamtd Д.В.» supersecret")
+    check("маскирование: логин в «ёлочках» не тронут",
+          masked == "док вход «Ghjrjamtd Д.В.» ***", masked)
     check("маскирование не трогает другие команды",
           mask_docsweb_password("док программы") == "док программы")
 
@@ -637,6 +653,17 @@ def test_service() -> None:
               res["ok"], res["msg"])
     sess = S.session_info("u2")
     check("сессия создана", sess and sess["username"] == "chief", str(sess))
+
+    # подсказка про кавычки: логин с пробелом ввели без кавычек — в пароле
+    # остался пробел («док вход Ghjrjamtd Д.В. пароль» -> login=Ghjrjamtd,
+    # password=«Д.В. пароль»)
+    with mock.patch("auth_service.authenticate_admin",
+                    return_value={"ok": False,
+                                  "error": "Неверный логин или пароль"}):
+        res = S.op_login("u7", "op", "Ghjrjamtd", "Д.В. пароль")
+        check("подсказка про кавычки при пробеле в пароле",
+              "в кавычки" in res["msg"] and "Ghjrjamtd Д.В." in res["msg"],
+              res["msg"])
 
     # клиент поднимаем на заглушке
     from docsweb_client import DocsWebClient

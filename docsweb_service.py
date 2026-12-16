@@ -133,7 +133,8 @@ def op_login(user_id: int, rc_username: str, login: str, password: str) -> dict:
     login = (login or "").strip()
     if not login or not password:
         return {"ok": False, "msg": "Укажите логин и пароль: "
-                "`док вход <логин> <пароль>`"}
+                "`док вход <логин> <пароль>`. Логин с пробелами — "
+                "в кавычках: `док вход \"Ghjrjamtd Д.В.\" <пароль>`"}
     if _login_throttled(login):
         log.warning("Режим документации: слишком много попыток входа (%s)",
                     login)
@@ -146,7 +147,13 @@ def op_login(user_id: int, rc_username: str, login: str, password: str) -> dict:
         _register_failed_login(login)
         log.info("Режим документации: отказ входа для %s (запрос от @%s)",
                  login, rc_username)
-        return {"ok": False, "msg": res.get("error") or "Вход не прошёл"}
+        msg = res.get("error") or "Вход не прошёл"
+        if " " in password:
+            # вероятный ввод логина с пробелами без кавычек: первый токен
+            # ушёл в логин, остальное — в пароль
+            msg += ("\nПодсказка: если логин содержит пробелы, возьмите его "
+                    "в кавычки: `док вход \"Ghjrjamtd Д.В.\" <пароль>`.")
+        return {"ok": False, "msg": msg}
     _sessions[user_id] = {
         "username": res["username"],
         "role": res.get("role") or "Администратор",
@@ -1022,8 +1029,8 @@ def op_command_run(user_id: int, name: str, args: str) -> dict:
 # ================================================================ справка
 DOCSWEB_HELP = """*Режим документации* — сервер Documentation_Editor из чата.
 Доступ: только роль «Администратор», вход `док вход <логин> <пароль>`.
-Если в логине есть пробелы, заключите его в кавычки:
-`док вход "Прокофьев Д.В." <пароль>`. Пароль может содержать пробелы.
+Логин с пробелами — обязательно в кавычках:
+`док вход "Ghjrjamtd Д.В." <пароль>`. Пароль может содержать пробелы.
 
 *Сессия и обзор*
   • `док сервер` — статус сервера Documentation_Editor

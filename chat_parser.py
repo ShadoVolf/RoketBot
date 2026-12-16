@@ -1156,7 +1156,7 @@ def mask_docsweb_password(text: str) -> str:
     m = re.search(
         r"""(?i)\b(?:док|docs?|документация)\s+"""
         r"""(?:вход|войти|login)\s+"""
-        r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
+        r"""("(?:[^"]*)"|'(?:[^']*)'|«(?:[^»]*)»|\S+)\s+(.+)$""",
         text)
     if not m:
         return text
@@ -1264,12 +1264,14 @@ def parse_docsweb(text: str) -> Optional[dict]:
         return {"intent": "docsweb", "params": p}
 
     if cmd == "login":
-        # Логин в кавычках может содержать пробелы; пароль — остаток
-        # строки и тоже может содержать пробелы (как в `sql вход`).
-        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        # Логин в кавычках может содержать пробелы ("Ghjrjamtd Д.В.",
+        # «Ghjrjamtd Д.В.»); пароль — остаток строки и тоже может
+        # содержать пробелы (как в `sql вход`).
+        quoted = re.match(r"""^[«"']([^»"']+)[»"'](?:\s+(.+))?$""",
+                          body, re.S)
         if quoted:
-            p["login"] = quoted.group(2).strip()
-            p["password"] = (quoted.group(3) or "").strip()
+            p["login"] = quoted.group(1).strip()
+            p["password"] = (quoted.group(2) or "").strip()
         else:
             mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
             p["login"] = mm.group(1) if mm else ""
