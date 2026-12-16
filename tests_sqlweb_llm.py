@@ -7,13 +7,17 @@
     LLM-сервер (LM Studio) не требуется.
 
 Проверяются:
-  * chat_parser: команда `sql ai <фраза>` (nl_sql), старая грамматика цела;
+  * chat_parser: команда `sql ai <фраза>` (nl_sql) и новая
+    `sql показать <фраза>` (nl_sql_show — только вывод SQL в чат,
+    без выполнения), старая грамматика цела;
   * sqlweb_llm.parse_command: выключатели, белый список команд, белые
     списки параметров, сортировка, query только при включённой генерации;
   * sqlweb_llm.generate_sql: пустой SQL + notes, markdown/мусор, второй
     оператор, диалект и схема в промпте;
   * sqlweb_service.op_ai_sql: SELECT сразу, UPDATE -> подтверждение,
     подсказки при выключенной функции и пустой фразе;
+  * sqlweb_service.op_ai_sql_show: LLM пишет SQL, бот выводит его
+    в чат и НЕ выполняет (запросы до сервера не доходят);
   * большие выборки SELECT -> PDF (_maybe_query_pdf): порог строк,
     превью в чате, выключатель SQLWEB_QUERY_PDF;
   * handlers: фраза вошедшего администратора -> команда режима
@@ -297,6 +301,26 @@ def test_parser() -> None:
     check("парсер: sql таблицы прежний",
           p and p["params"].get("num") == 1, str(p))
 
+    # `sql показать <фраза>` — LLM пишет SQL, бот выводит его без выполнения
+    p = parse("sql показать 10 последних строк psidata")
+    check("парсер: sql показать -> nl_sql_show",
+          p and p["intent"] == "sqlweb"
+          and p["params"] == {"cmd": "nl_sql_show",
+                              "phrase": "10 последних строк psidata"},
+          str(p))
+    for word in ("sql покажи", "sql показ", "sql show"):
+        p = parse(f"{word} топ пользователей")
+        check(f"парсер: {word} -> nl_sql_show",
+              p and p["params"]["cmd"] == "nl_sql_show"
+              and p["params"]["phrase"] == "топ пользователей", str(p))
+    p = parse("sql показать")
+    check("парсер: sql показать без фразы -> пустая phrase",
+          p and p["params"].get("phrase") == "", str(p))
+    p = parse_sqlweb("sql показать 5 строк")
+    check("парсер: числовое начало фразы не тронуто (показать)",
+          p["params"]["phrase"] == "5 строк" and "num" not in p["params"],
+          str(p))
+
 
 # ==========================================================================
 # 2. sqlweb_llm.parse_command
@@ -522,6 +546,50 @@ def test_service() -> None:
     if res.get("file") and os.path.isfile(res["file"]):
         os.remove(res["file"])
 
+    # ------------------------------------------------ sql показать (без выполнения)
+    # LLM пишет SQL, бот выводит его в чат и НЕ выполняет
+    _STATE["queries"].clear()
+    _queue('{"sql": "SELECT id, name FROM users WHERE age > 25 LIMIT 10", '
+           '"notes": "фильтр по возрасту"}')
+    res = S.op_ai_sql_show("u2", 1, "пользователи старше 25")
+    check("op_ai_sql_show: SQL показан в чате",
+          res["ok"] and "```sql" in res["msg"] and "не выполнен" in res["msg"]
+          and res.get("ai_sql", "").startswith("SELECT id, name"),
+          str(res)[:300])
+    check("op_ai_sql_show: SQL НЕ выполнен",
+          not _STATE["queries"], str(_STATE["queries"]))
+    check("op_ai_sql_show: заметка и подсказка как выполнить",
+          "Заметка: фильтр" in res["msg"] and "sql запрос" in res["msg"]
+          and "sql ai" in res["msg"], res["msg"][-300:])
+
+    # пустая фраза -> подсказка с именем команды
+    res = S.op_ai_sql_show("u2", 1, "")
+    check("op_ai_sql_show: пустая фраза -> подсказка",
+          not res["ok"] and "sql показать" in res["msg"], str(res))
+
+    # выключенная генерация
+    with mock.patch("sqlweb_service._llm_gen_enabled", return_value=False):
+        res = S.op_ai_sql_show("u2", 1, "фраза")
+        check("op_ai_sql_show выключен -> подсказка",
+              not res["ok"] and "SQLWEB_LLM_SQL" in res["msg"], str(res))
+
+    # LLM не смогла составить SQL -> причина в сообщении
+    _queue('{"sql": "", "notes": "таблицы invoices нет в схеме"}')
+    res = S.op_ai_sql_show("u2", 1, "покажи invoices")
+    check("op_ai_sql_show: отказ LLM -> причина",
+          not res["ok"] and "invoices нет в схеме" in res["msg"], str(res))
+
+    # без сессии -> NotAuthorized
+    try:
+        S.op_ai_sql_show("nobody", 1, "фраза")
+        check("op_ai_sql_show без сессии -> NotAuthorized", False)
+    except S.NotAuthorized:
+        check("op_ai_sql_show без сессии -> NotAuthorized", True)
+
+    # справка упоминает новую команду
+    check("SQLWEB_HELP: sql показать",
+          "sql показать" in S.SQLWEB_HELP)
+
     # выход из сессии
     S.op_logout("u2")
 
@@ -594,6 +662,23 @@ def test_handlers() -> None:
     check("sql ai в чате: SQL и результат",
           any("SQL по фразе" in t and "Иванов" in t for t in fake.sent),
           str(fake.sent))
+
+    # полная команда через handle(): `sql показать` — SQL в чате, без выполнения
+    n_queries = len(_STATE["queries"])
+    _queue('{"sql": "SELECT id, name FROM users LIMIT 5", "notes": ""}')
+    _send("sql показать первые пять пользователей")
+    check("sql показать в чате: сам SQL без выполнения",
+          any("SQL по фразе" in t and "не выполнен" in t
+              and "```sql" in t for t in fake.sent)
+          and not any("Иванов" in t for t in fake.sent),
+          str(fake.sent))
+    check("sql показать: на сервер не ушло ни одного запроса",
+          len(_STATE["queries"]) == n_queries, str(_STATE["queries"]))
+
+    # HELP_TEXT упоминает новую команду
+    from handlers import HELP_TEXT
+    check("HELP_TEXT: sql показать",
+          "sql показать" in HELP_TEXT)
 
     # LLM-фолбэк не мешает детерминированным командам SQL-режима
     _send("sql подключения")
