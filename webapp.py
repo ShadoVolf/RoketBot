@@ -75,6 +75,7 @@ SETTING_KEYS = (
     "DB_URL", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD",
     "DB_SPEC_TABLE", "DB_PSIDATA_TABLE", "DB_PSIDATA_TEMP_TABLE",
     "DB_SPC_MAP_TABLE", "DB_PSIDATA_MAP_TABLE", "DB_PROTOCOL_HEADER_TABLE",
+    "DB_BOT_COMMANDS_TABLE", "DB_BOT_CATEGORIES_TABLE",
     "LLM_ENABLED", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY",
     "LLM_TIMEOUT", "LLM_TEMPERATURE", "LLM_MAX_TOKENS",
     "BOT_REPORTS_DIR", "BOT_LOG_LEVEL", "BOT_MAX_ROWS_IN_CHAT", "BOT_FONTS_DIR",
@@ -114,6 +115,8 @@ ENV_DEFAULTS: dict[str, str] = {
     "DB_SPC_MAP_TABLE": "spc_map_table",
     "DB_PSIDATA_MAP_TABLE": "psidata_map_table",
     "DB_PROTOCOL_HEADER_TABLE": "psi_measure_protokol_id",
+    "DB_BOT_COMMANDS_TABLE": "bot_commands",
+    "DB_BOT_CATEGORIES_TABLE": "bot_command_categories",
     "LLM_ENABLED": "true",
     "LLM_BASE_URL": "http://172.16.36.76:1234",
     "LLM_MODEL": "google/gemma-4-e4b-it",
@@ -172,6 +175,7 @@ ENV_DEFAULTS: dict[str, str] = {
 TABLE_KEYS_NONEMPTY = {
     "DB_SPEC_TABLE", "DB_PSIDATA_TABLE", "DB_PSIDATA_TEMP_TABLE",
     "DB_SPC_MAP_TABLE", "DB_PSIDATA_MAP_TABLE", "DB_PROTOCOL_HEADER_TABLE",
+    "DB_BOT_COMMANDS_TABLE", "DB_BOT_CATEGORIES_TABLE",
 }
 
 
@@ -690,6 +694,12 @@ def create_app(manager: BotManager) -> FastAPI:
             import sqlweb_service
             sqlweb_service.drop_client()
             sqlweb_service.reset_limits_cache()
+        except Exception:                                # noqa: BLE001
+            pass
+        # имена таблиц команд тоже читаются один раз (кэш DDL)
+        try:
+            import command_service
+            command_service.reset_tables_cache()
         except Exception:                                # noqa: BLE001
             pass
         manager.append_log("SYSTEM", "settings",
