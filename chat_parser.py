@@ -483,6 +483,14 @@ def parse(text: str) -> Optional[dict]:
     if _HELP_RE.match(low):
         return {"intent": "help", "params": {}}
 
+    # --- сохранённые команды пользователя (command_service) ----------------
+    # «Команда <имя> [<данные>]», «Сценарий … Сохранить команду …», вход/выход,
+    # «список команд [категория <кат>]» — детерминированная грамматика до
+    # LLM-фолбэка (SQL-сценарии не должны попадать в модель).
+    saved_cmd = parse_user_commands(t)
+    if saved_cmd is not None:
+        return saved_cmd
+
     code = SPEC_CODE_RE.search(t)
     code_val = code.group(1) if code else None
 
@@ -658,7 +666,11 @@ _SQLWEB_DIRECTION = {"desc": "desc", "убыв": "desc", "asc": "asc", "возр
 
 # слово команды -> каноническое имя cmd
 _SQLWEB_CMDS = {
-    "help": "help", "справка": "help", "команды": "help", "?": "help",
+    "help": "help", "справка": "help", "?": "help",
+    "команды": "cmd_list", "command": "cmd_list", "commands": "cmd_list",
+    "категории": "cmd_categories", "категорий": "cmd_categories",
+    "categories": "cmd_categories",
+    "команда": "command",
     "вход": "login", "войти": "login", "login": "login", "log": "login",
     "выход": "logout", "выйти": "logout", "logout": "logout", "exit": "logout",
     "кто": "who", "who": "who", "whoami": "who",
@@ -691,7 +703,7 @@ _SQLWEB_CMDS = {
 
 
 def mask_password(text: str) -> str:
-    """Спрятать пароль из «sql вход <логин> <пароль>» (логи, телеметрия).
+    """Спрятать пароль из «sql вход …» и «вход …» (логи, телеметрия).
 
     Пароль — весь остаток строки (может содержать пробелы). Команды без
     пароля и любой другой текст возвращаются без изменений.
@@ -699,7 +711,7 @@ def mask_password(text: str) -> str:
     if not text:
         return text
     m = re.search(
-        r"""(?i)\b(?:sql|скл)\s+(?:вход|войти|login|log)\s+"""
+        r"""(?i)\b(?:(?:sql|скл)\s+)?(?:вход|войти|login|log)\s+"""
         r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
         text)
     if not m:
@@ -756,15 +768,49 @@ def parse_sqlweb(text: str) -> Optional[dict]:
 
     p: dict = {"cmd": cmd}
 
+    # --- сохранённые команды: списки/категории/выполнение -------------------
+    # Доступны и без сессии SQL-режима (права проверяет command_service):
+    # `sql команды [категория <кат>]`, `sql категории`, `sql команда <имя> …`
+    if cmd == "cmd_list":
+        category = ""
+        cm = _CMD_CATEGORY_RE.search(body)
+        if cm:
+            category = cm.group(1).strip()
+        elif body.strip():
+            category = body.strip()
+        p["category"] = category
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "cmd_categories":
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "command":
+        sub_cmd, sub_params = _parse_command_rest(body)
+        p["cmd"] = sub_cmd
+        p.update(sub_params)
+        return {"intent": "sqlweb", "params": p}
+
     if cmd in ("help", "logout", "who", "server", "connections"):
         return {"intent": "sqlweb", "params": p}
 
-    if cmd in ("nl_sql", "nl_sql_show"):
-        # `sql ai <фраза>` — LLM сама пишет SQL по описанию и выполняет его
-        # (см. sqlweb_service.op_ai_sql); `sql показать <фраза>` — то же, но
-        # SQL только выводится в чат, без выполнения (op_ai_sql_show).
-        # Обе разбираются ДО номера подключения: фраза может начинаться
-        # с числа («10 последних строк …»).
+    if cmd == "nl_sql":
+        # `sql ai команда <имя> [категория <кат>] [доступ <уровень>] <описание>`
+        # — LLM пишет сценарий и сохраняет его как команду после
+        # подтверждения (sqlweb_service.op_ai_command_create).
+        cm = re.match(r"^команда\s*<([^<>]+)>\s*(.*)$", body, re.I | re.S)
+        if cm:
+            category, access_spec, phrase = _extract_cmd_options(cm.group(2))
+            p.update({"cmd": "nl_cmd_create", "name": cm.group(1).strip(),
+                      "category": category, "access_spec": access_spec,
+                      "phrase": phrase})
+            return {"intent": "sqlweb", "params": p}
+        # обычный `sql ai <фраза>` — LLM пишет SQL и выполняет его
+        p["phrase"] = body
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "nl_sql_show":
+        # `sql показать <фраза>` — LLM пишет SQL и только выводит его в чат
+        # (без выполнения); разбирается до номера подключения, как nl_sql.
         p["phrase"] = body
         return {"intent": "sqlweb", "params": p}
 
@@ -923,3 +969,195 @@ def parse_sqlweb(text: str) -> Optional[dict]:
         return {"intent": "sqlweb", "params": p}
 
     return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+
+# ==========================================================================
+# Сохранённые команды (command_service): SQL-сценарии с короткими именами.
+# Грамматика обычного режима (без префикса «sql») и общие помощники для
+# SQL-режима (`sql команда …`). Обработчик — handlers._do_user_command;
+# права — command_service (уровни SQL / Общая / Скрытая / Доступ).
+# ==========================================================================
+
+# «Команда <имя> [<данные> …]» — имя и данные в угловых скобках
+_CMD_WORD_RE = re.compile(r"^\s*команда\b[ \t]*(.*)$", re.I | re.S)
+# подкоманды: «Команда Изменить|Удалить|Показать <имя> …»
+_CMD_SUB_RE = re.compile(
+    r"^\s*(изменить|обновить|удалить|показать|покажи)\b[ \t]*(.*)$", re.I | re.S)
+# «Сценарий <SQL> Сохранить команду <имя> …»
+_SCENARIO_RE = re.compile(r"^\s*сценарий\b[ \t]*(.*)$", re.I | re.S)
+_SAVE_CMD_RE = re.compile(r"\bсохранить\s+команду\s*<([^<>]+)>", re.I)
+# опции: «категория <имя>» и «доступ <уровень[:роли]>»
+_CMD_CATEGORY_RE = re.compile(r"\bкатегория\s*<([^<>]+)>", re.I)
+_CMD_ACCESS_RE = re.compile(r"\bдоступ\s*<([^<>]*)>", re.I)
+# вход/выход для команд уровня «Доступ» (логин/пароль как у sql вход)
+_USER_LOGIN_RE = re.compile(r"^\s*(?:вход|войти)\s+(.+)$", re.I | re.S)
+_USER_LOGOUT_RE = re.compile(r"^\s*(?:выход|выйти|logout|exit)\s*$", re.I)
+# списки
+_CMD_LIST_RE = re.compile(r"^\s*список\s+команд\b[ \t]*(.*)$", re.I | re.S)
+_CATEGORIES_LIST_RE = re.compile(
+    r"^\s*(?:список\s+)?категор(?:ии|ий)\b[ \t]*$", re.I)
+# первый токен в угловых скобках: «<имя>» -> (имя, остаток)
+_ANGLE_TOKEN_RE = re.compile(r"^\s*<([^<>]+)>\s*(.*)$", re.S)
+
+
+def _cmd_name_token(text: str, strict: bool = False) -> tuple[str, str]:
+    """Имя команды из начала текста: «<имя>» -> («имя», остаток).
+
+    strict=False (подкоманды Изменить/Удалить/Показать и LLM-разбор):
+    если угловых скобок нет, имя — первое слово. strict=True (выполнение
+    «Команда <имя> …»): без скобок имя пустое — сервис ответит подсказкой.
+    """
+    text = (text or "").strip()
+    m = _ANGLE_TOKEN_RE.match(text)
+    if m:
+        return m.group(1).strip(), m.group(2)
+    if strict or not text:
+        return "", text
+    parts = text.split(None, 1)
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+def _cmd_data_tokens(text: str) -> tuple[list, Optional[str]]:
+    """Данные выполнения «… <данные1> <данные2>» -> ([данные], мусор|None).
+
+    Каждое данное — в своих угловых скобках (см. задание). Если между
+    скобками есть посторонний текст, он возвращается вторым элементом —
+    сервис покажет ошибку формата.
+    """
+    data: list = []
+    bad: Optional[str] = None
+    pos = 0
+    for m in re.finditer(r"<([^<>]*)>", text or ""):
+        before = text[pos:m.start()]
+        if before.strip():
+            bad = bad or before.strip()
+            break
+        data.append(m.group(1).strip())
+        pos = m.end()
+    if bad is None:
+        rest = (text or "")[pos:].strip()
+        if rest:
+            bad = rest
+    return data, bad
+
+
+def _extract_cmd_options(text: str) -> tuple[str, str, str]:
+    """Выкусить «категория <…>» и «доступ <…>» из остатка команды.
+
+    Возвращает (категория, спецификация доступа, остаток без опций).
+    """
+    category = ""
+    access_spec = ""
+    rest = text or ""
+    cm = _CMD_CATEGORY_RE.search(rest)
+    if cm:
+        category = cm.group(1).strip()
+        rest = rest[:cm.start()] + " " + rest[cm.end():]
+    am = _CMD_ACCESS_RE.search(rest)
+    if am:
+        access_spec = am.group(1).strip()
+        rest = rest[:am.start()] + " " + rest[am.end():]
+    return category, access_spec, rest.strip()
+
+
+def _parse_command_rest(rest: str) -> tuple[str, dict]:
+    """Разбор тела после «Команда»/«sql команда».
+
+    Возвращает (intent, params) для cmd_run / cmd_modify / cmd_delete /
+    cmd_show. Подкоманды меняют категорию/доступ команды (SQL-режим).
+    """
+    rest = (rest or "").strip()
+    sm = _CMD_SUB_RE.match(rest)
+    if sm:
+        sub = sm.group(1).lower()
+        tail = sm.group(2).strip()
+        name, tail = _cmd_name_token(tail)
+        if sub in ("изменить", "обновить"):
+            category, access_spec, _ = _extract_cmd_options(tail)
+            return "cmd_modify", {"name": name, "category": category,
+                                  "access_spec": access_spec}
+        if sub == "удалить":
+            return "cmd_delete", {"name": name}
+        return "cmd_show", {"name": name}
+    # выполнение: «Команда <имя> [<данные> …]» — имя строго в <>
+    name, tail = _cmd_name_token(rest, strict=True)
+    data, bad = _cmd_data_tokens(tail)
+    return "cmd_run", {"name": name, "data": data, "bad": bad}
+
+
+def parse_user_commands(text: str) -> Optional[dict]:
+    """Интенты сохранённых команд (command_service) или None.
+
+    Грамматика (доступна и без входа; права проверяет сервис):
+      * `Команда <имя> [<данные> …]` — выполнить команду;
+      * `Команда Изменить <имя> [категория <кат>] [доступ <уровень>]`;
+      * `Команда Удалить <имя>` / `Команда Показать <имя>`;
+      * `Сценарий <SQL> Сохранить команду <имя> [категория <кат>]
+         [доступ <уровень>]` — сохранить новую команду (SQL-режим);
+      * `вход <логин> <пароль>` / `выход` — сессия для команд «Доступ»;
+      * `список команд [категория <кат>]` / `категории` — списки.
+    """
+    if not text or not text.strip():
+        return None
+    t = text.strip()
+
+    # --- Сценарий <SQL> Сохранить команду <имя> [опции] --------------------
+    m = _SCENARIO_RE.match(t)
+    if m:
+        rest = m.group(1)
+        sm = _SAVE_CMD_RE.search(rest)
+        if sm:
+            body = rest[:sm.start()].strip()
+            # сценарий — в угловых скобках (внутри могут быть < > сравнения,
+            # поэтому скобки срезаем только по краям)
+            if body.startswith("<") and body.endswith(">"):
+                body = body[1:-1].strip()
+            category, access_spec, _ = _extract_cmd_options(rest[sm.end():])
+            return {"intent": "cmd_save", "params": {
+                "body": body, "name": sm.group(1).strip(),
+                "category": category, "access_spec": access_spec}}
+        # «Сценарий …» без «Сохранить команду» — не наша команда (ниже
+        # текст разберётся остальной грамматикой бота)
+
+    # --- Команда … ----------------------------------------------------------
+    m = _CMD_WORD_RE.match(t)
+    if m:
+        sub_cmd, sub_params = _parse_command_rest(m.group(1))
+        if (sub_cmd == "cmd_run" and not sub_params["name"]):
+            # «Команда …» без <имени> в скобках — скорее всего обычная
+            # фраза, а не вызов: отдаём текст дальнейшей грамматике / LLM
+            return None
+        return {"intent": sub_cmd, "params": sub_params}
+
+    # --- вход / выход (для команд уровня «Доступ») --------------------------
+    m = _USER_LOGIN_RE.match(t)
+    if m:
+        body = m.group(1).strip()
+        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        if quoted:
+            login = quoted.group(2).strip()
+            password = (quoted.group(3) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            login = mm.group(1) if mm else ""
+            password = (mm.group(2) or "").strip() if mm else ""
+        return {"intent": "user_login",
+                "params": {"login": login, "password": password}}
+    if _USER_LOGOUT_RE.match(t):
+        return {"intent": "user_logout", "params": {}}
+
+    # --- списки команд и категорий ------------------------------------------
+    m = _CMD_LIST_RE.match(t)
+    if m:
+        rest = m.group(1).strip()
+        category = ""
+        cm = _CMD_CATEGORY_RE.search(rest)
+        if cm:
+            category = cm.group(1).strip()
+        elif rest:
+            category = rest
+        return {"intent": "cmd_list", "params": {"category": category}}
+    if _CATEGORIES_LIST_RE.match(t):
+        return {"intent": "cmd_categories", "params": {}}
+
+    return None
