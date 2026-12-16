@@ -29,6 +29,9 @@ import sqlweb_client
 from sqlweb_client import SqlWebClient, SqlWebError
 import pdf_render
 import sqlweb_llm
+import sqlweb_scenarios
+import sqlweb_charts
+import sqlweb_stats
 from chat_parser import mask_password  # noqa: F401 — реэкспорт для тестов
 from config import SETTINGS
 
@@ -877,6 +880,12 @@ def op_ai_sql(user_id: int, num: Optional[int], phrase: str,
         return res
     res["msg"] = head + "\n\n" + str(res.get("msg") or "")
     res["ai_sql"] = sql
+    # предложение сохранить SQL как сценарий (успешный SELECT при
+    # включённых сценариях) — handlers покажет диалог сохранения
+    if res.get("ok") and _scenarios_enabled() and not _write_sql(sql):
+        res["save_scenario"] = {
+            "sql": sql, "phrase": phrase[:200],
+            "params": sqlweb_scenarios.extract_params(sql)}
     return res
 
 
@@ -1122,6 +1131,266 @@ def op_export(user_id: int, num: Optional[int], table: str, fmt: str = "xlsx",
     return {"ok": True, "file": path, "msg": caption}
 
 
+# ================================================================ сценарии
+def _scenarios_enabled() -> bool:
+    """Сценарии/графики/статистика включены (SQLWEB_SCENARIOS_ENABLED)."""
+    return bool(SETTINGS.sqlweb_scenarios_enabled)
+
+
+def _scenario_run_sql(sc: dict, args: str) -> dict:
+    """SQL сценария с подставленными значениями. {'sql'} или {'ok': False}."""
+    values, errors = sqlweb_scenarios.parse_args(args or "",
+                                                 sc.get("params") or [])
+    if errors:
+        return {"ok": False,
+                "msg": "Значения параметров не приняты: "
+                       + "; ".join(errors) + "."}
+    sql, errors = sqlweb_scenarios.render_sql(sc.get("sql") or "", values)
+    if errors:
+        params = ", ".join(p["name"] for p in (sc.get("params") or []))
+        return {"ok": False,
+                "msg": ("Сценарию нужны значения параметров: " + params
+                        + ". Передайте их после имени: "
+                          "`sql сценарий <имя> <имя=значение …>` "
+                          "или по порядку.")}
+    return {"sql": sql}
+
+
+def op_scenario_list(user_id: int) -> dict:
+    """`sql сценарии` — список сохранённых сценариев."""
+    require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    items = sqlweb_scenarios.list_scenarios()
+    if not items:
+        return {"ok": True, "msg": (
+            "Сценариев пока нет. Создайте:\n"
+            "```\nsql сценарий создать <имя> <SQL с :параметрами>\n```\n"
+            "Например: `sql сценарий создать psidata_msk SELECT "
+            "Measure_ID, N, F, R, C0, C1, Fmax, Fmin FROM psidata "
+            "WHERE msk = :msk LIMIT 200`")}
+    lines = [f"Сценарии SQL-режима ({len(items)}):"]
+    for s in items:
+        params = ", ".join(p["name"] for p in (s.get("params") or []))
+        head = " ".join(str(s.get("sql") or "").split())[:80]
+        lines.append(f"  • `{s['name']}`"
+                     + (f" ({params})" if params else "")
+                     + f" — {head}")
+        if s.get("description"):
+            lines.append(f"      {str(s['description'])[:120]}")
+    lines.append("")
+    lines.append("Запуск: `sql сценарий <имя> [значения параметров]`.")
+    return {"ok": True, "msg": "\n".join(lines)}
+
+
+def _scenarios_disabled_msg() -> str:
+    return ("Сценарии SQL-режима выключены (SQLWEB_SCENARIOS_ENABLED=false).")
+
+
+def op_scenario_create(user_id: int, name: str, sql: str,
+                       database: str = "") -> dict:
+    """`sql сценарий создать <имя> <SQL>` — сохранить шаблон."""
+    sess = require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    res = sqlweb_scenarios.create(
+        name, sql, database=database,
+        created_by=str(sess.get("username") or ""))
+    return res
+
+
+def op_scenario_show(user_id: int, name: str) -> dict:
+    """`sql сценарий показать <имя>` — SQL и параметры сценария."""
+    require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    sc, cands = sqlweb_scenarios.find(name)
+    if sc is None:
+        return {"ok": False,
+                "msg": sqlweb_scenarios._not_found(name, cands)}
+    params = ", ".join(p["name"] for p in (sc.get("params") or []))
+    lines = [f"Сценарий `{sc['name']}`:"]
+    if sc.get("description"):
+        lines.append(f"  Описание: {sc['description']}")
+    if params:
+        lines.append(f"  Параметры: {params}")
+    lines.append(f"  Запусков: {int(sc.get('uses') or 0)}; создал "
+                 f"{sc.get('created_by') or '—'} "
+                 f"{sc.get('created_at') or ''}")
+    lines.append("```sql\n" + str(sc.get("sql") or "") + "\n```")
+    lines.append("Запуск: `sql сценарий "
+                 + str(sc["name"])
+                 + (" <" + " ".join(p["name"] for p in sc["params"]) + ">"
+                    if params else "") + "`")
+    return {"ok": True, "msg": "\n".join(lines)}
+
+
+def op_scenario_delete(user_id: int, name: str) -> dict:
+    """`sql сценарий удалить <имя>` — убрать сценарий."""
+    require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    return sqlweb_scenarios.delete(name)
+
+
+def op_scenario_run(user_id: int, name: str, args: str = "",
+                    num: Optional[int] = None) -> dict:
+    """`sql сценарий <имя> [значения…]` — выполнить сохранённый SQL.
+
+    SELECT — сразу (большие выборки — PDF, как у `sql запрос`), изменяющие
+    операторы — через подтверждение. Дополнительно возвращает 'scenario'
+    для телеметрии и 'sql' для повторного запуска.
+    """
+    sess = require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    sc, cands = sqlweb_scenarios.find(name)
+    if sc is None:
+        return {"ok": False,
+                "msg": sqlweb_scenarios._not_found(name, cands)}
+    prep = _scenario_run_sql(sc, args or "")
+    if not prep.get("sql"):
+        return {"ok": False, "msg": prep.get("msg") or ""}
+    sql = prep["sql"]
+    database = str(sc.get("database") or "")
+    res = op_query(user_id, num, sql, database=database)
+    if res.get("ok") and not res.get("confirm"):
+        sqlweb_scenarios.mark_used(sc["name"])
+        head = (f"Сценарий `{sc['name']}`:\n```sql\n{sql}\n```\n")
+        res["msg"] = head + str(res.get("msg") or "")
+    res["scenario"] = sc["name"]
+    res["sql"] = sql
+    return res
+
+
+# ==================================================== графики и статистика
+def _select_res(user_id: int, num: Optional[int], sql: str,
+                database: str, params: dict) -> dict:
+    """Выполнить SELECT для графика/статистики: {'res', 'sql'} или отказ.
+
+    SELECT с параметрами сценария :name/? подставляет значения; PDF и
+    подтверждения не нужны — для построения картинки достаточно строк.
+    """
+    sess = require_session(user_id)
+    conn, err = resolve_connection(sess, num)
+    if err:
+        return {"ok": False, "msg": err}
+    conn_id = int(conn["id"])
+    sql_params = sqlweb_scenarios.extract_params(sql)
+    if sql_params:
+        values, errors = sqlweb_scenarios.parse_args(
+            str(params.get("args") or ""), sql_params)
+        if errors:
+            return {"ok": False, "msg": "Параметры запроса: "
+                    + "; ".join(errors)}
+        sql, errors = sqlweb_scenarios.render_sql(sql, values)
+        if errors:
+            return {"ok": False, "msg": "; ".join(errors)}
+    if not re.match(r"^\s*(select|with)\b", sql or "", re.I):
+        return {"ok": False, "msg": "Для графика/статистики нужен SELECT "
+                "(или WITH … SELECT) — изменяющие операторы не выполняются."}
+    limit = _server_max_rows() or 5000
+    try:
+        res = client().query(conn_id, sql, database=database,
+                             limit=limit)
+    except SqlWebError as e:
+        return {"ok": False, "msg": f"[ERR] {e}"}
+    sess["conn_id"] = conn_id
+    if res.get("kind") != "select":
+        return {"ok": False, "msg": "Запрос не вернул выборку данных."}
+    if not (res.get("rows") or []):
+        return {"ok": False, "msg": "Запрос вернул 0 строк — строить нечего."}
+    return {"ok": True, "res": res, "sql": sql, "conn": conn}
+
+
+def _chart_source(user_id: int, num: Optional[int], params: dict
+                  ) -> dict:
+    """Данные для графика/статистики: SQL из команды или сценарий."""
+    scen_name = str(params.get("scenario") or "").strip()
+    database = str(params.get("database") or "")
+    if scen_name:
+        sc, cands = sqlweb_scenarios.find(scen_name)
+        if sc is None:
+            return {"ok": False, "msg": sqlweb_scenarios._not_found(scen_name,
+                                                                   cands)}
+        prep = _scenario_run_sql(sc, str(params.get("args") or ""))
+        if not prep.get("sql"):
+            return {"ok": False, "msg": prep.get("msg") or ""}
+        out = _select_res(user_id, num, prep["sql"],
+                          str(sc.get("database") or database), params)
+        if out.get("ok"):
+            out["scenario"] = sc["name"]
+            sqlweb_scenarios.mark_used(sc["name"])
+        return out
+    sql = str(params.get("sql") or "").strip()
+    if not sql:
+        return {"ok": False, "msg": "Укажите SELECT или сценарий: "
+                "`sql график SELECT …` / `sql график сценарий <имя> "
+                "[значения]`."}
+    return _select_res(user_id, num, sql, database, params)
+
+
+def op_chart(user_id: int, num: Optional[int], kind: str,
+             params: dict) -> dict:
+    """`sql график|гистограмма|плотность …` — PNG в чат.
+
+    kind: 'line' | 'hist' | 'density'. Возвращает {'file', 'msg'}.
+    """
+    require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    if kind not in sqlweb_charts.KINDS:
+        return {"ok": False, "msg": f"Неизвестный вид графика «{kind}»."}
+    src = _chart_source(user_id, num, params)
+    if not src.get("ok"):
+        return {"ok": False, "msg": str(src.get("msg") or "")}
+    res, sql = src["res"], src["sql"]
+    kind_name = sqlweb_charts.KINDS[kind][0]
+    scen_note = (f" (сценарий `{src['scenario']}`)"
+                 if src.get("scenario") else "")
+    title = f"{kind_name.capitalize()} по данным SQL{scen_note}"
+    chart = sqlweb_charts.build(kind, res, title,
+                                x=str(params.get("x") or ""),
+                                y=str(params.get("y") or ""),
+                                table="", bins=int(params.get("bins") or 0))
+    if chart.get("error"):
+        return {"ok": False, "msg": chart["error"]}
+    head = (f"Источник{scen_note}: ```sql\n{sql.strip()[:400]}\n```"
+            f"({int(res.get('row_count') or len(res.get('rows') or []))} "
+            f"строк, {int(res.get('duration_ms') or 0)} мс)")
+    return {"ok": True, "file": chart["png"],
+            "msg": f"{chart['caption']}\n{head}"}
+
+
+def op_stats(user_id: int, num: Optional[int], params: dict) -> dict:
+    """`sql статистика …` — описательная статистика по данным SELECT."""
+    require_session(user_id)
+    if not _scenarios_enabled():
+        return {"ok": False, "msg": _scenarios_disabled_msg()}
+    src = _chart_source(user_id, num, params)
+    if not src.get("ok"):
+        return {"ok": False, "msg": str(src.get("msg") or "")}
+    res, sql = src["res"], src["sql"]
+    calc = sqlweb_stats.compute(res, column=str(params.get("column") or ""))
+    if calc.get("error"):
+        return {"ok": False, "msg": calc["error"]}
+    title = ("Статистика по данным SQL"
+             + (f" (сценарий `{src['scenario']}`)" if src.get("scenario")
+                else ""))
+    single = str(params.get("column") or "").strip()
+    if single:
+        low = {str(c).lower(): str(c) for c in (res.get("columns") or [])}
+        real = low.get(single.lower(), single)
+        st = (calc.get("columns") or {}).get(real)
+        if st:
+            msg = sqlweb_stats.format_column_detail(st, real, title)
+        else:
+            msg = sqlweb_stats.format_stats(calc, title, sql)
+    else:
+        msg = sqlweb_stats.format_stats(calc, title, sql)
+    return {"ok": True, "msg": msg}
+
+
 # ================================================================ справка
 SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-web-client из чата.
 Доступ: только роль «Администратор», вход `sql вход <логин> <пароль>`.
@@ -1153,9 +1422,29 @@ SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-we
   • `sql запрос [N] <SQL>` — один оператор (SELECT, UPDATE, ...)
   • `sql скрипт [N] <SQL; SQL; ...>` — пакет операторов
 
+*Сценарии — именованные SQL-шаблоны с параметрами (SQLWEB_SCENARIOS_ENABLED)*
+  • `sql сценарий создать <имя> <SQL с :параметрами>` — сохранить
+    (например: `sql сценарий создать psidata_msk SELECT Measure_ID, N, F, R,
+    C0, C1, Fmax, Fmin FROM psidata WHERE msk = :msk LIMIT 200`)
+  • `sql сценарии` — список; `sql сценарий показать <имя>` — SQL и параметры
+  • `sql сценарий <имя> [значения…]` — запуск: значения по имени
+    (`msk=26-6537`) или по порядку (`26-6537`); `?` в SQL — позиционный
+    параметр; строки можно брать в кавычки
+  • `sql сценарий удалить <имя>` — удалить
+
+*Графики и статистика по данным (SQLWEB_SCENARIOS_ENABLED)*
+  • `sql график [N] <SELECT> [x=<колонка>] [y=<колонка>]` — линейный график
+    числовых колонок; `sql график сценарий <имя> [значения]` — по сценарию
+  • `sql гистограмма [N] <SELECT> [по <колонка>] [корзин <n>]` — гистограмма
+  • `sql плотность [N] <SELECT> [по <колонка>]` — плотность распределения
+    (гистограмма + KDE)
+  • `sql статистика [N] <SELECT> [по <колонке>]` — N, мин/макс, среднее,
+    медиана, квартили, СКО, CV, выбросы IQR по числовым колонкам
+
 *LLM-помощники (каждый отключается в .env)*
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его;
-    SELECT сразу, изменяющие операторы — после подтверждения
+    SELECT сразу, изменяющие операторы — после подтверждения;
+    после выполнения бот предложит сохранить SQL как сценарий
     (выключатель SQLWEB_LLM_SQL)
   • обычные фразы вошедшего администратора («покажи таблицы»,
     «структура psidata») бот переводит в команды режима

@@ -678,6 +678,10 @@ const SETTINGS_SCHEMA = [
     ["SQLWEB_QUERY_PDF", "Большие выборки PDF-файлом (SQLWEB_QUERY_PDF)"],
     ["SQLWEB_PDF_ROWS_MIN", "Порог строк для PDF (SQLWEB_PDF_ROWS_MIN)"],
   ]},
+  { legend: "SQL-режим: сценарии, графики, статистика", fields: [
+    ["SQLWEB_SCENARIOS_ENABLED", "Сценарии/графики/статистика включены (SQLWEB_SCENARIOS_ENABLED)"],
+    ["SQLWEB_SCENARIOS_FILE", "Файл хранилища сценариев, пусто = data/sqlweb_scenarios.json (SQLWEB_SCENARIOS_FILE)"],
+  ]},
   { legend: "Прочее", fields: [
     ["BOT_REPORTS_DIR", "Папка PDF-отчётов (BOT_REPORTS_DIR)"],
     ["BOT_LOG_LEVEL", "Уровень логов (BOT_LOG_LEVEL)"],

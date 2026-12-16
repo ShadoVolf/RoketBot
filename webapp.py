@@ -92,6 +92,7 @@ SETTING_KEYS = (
     "SQLWEB_VERIFY_SSL", "SQLWEB_CA_BUNDLE",
     "SQLWEB_LLM_ENABLED", "SQLWEB_LLM_SQL", "SQLWEB_LLM_MAX_TABLES",
     "SQLWEB_LLM_SCHEMA_LIMIT", "SQLWEB_QUERY_PDF", "SQLWEB_PDF_ROWS_MIN",
+    "SQLWEB_SCENARIOS_ENABLED", "SQLWEB_SCENARIOS_FILE",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -162,6 +163,8 @@ ENV_DEFAULTS: dict[str, str] = {
     "SQLWEB_LLM_SCHEMA_LIMIT": "3",
     "SQLWEB_QUERY_PDF": "true",
     "SQLWEB_PDF_ROWS_MIN": "50",
+    "SQLWEB_SCENARIOS_ENABLED": "true",
+    "SQLWEB_SCENARIOS_FILE": "",
 }
 
 # Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
