@@ -18,7 +18,7 @@ API (аналог server.ts):
   DELETE /api/errors/{id}             — удалить запись
   DELETE /api/errors                  — очистить решённые
   GET/PUT /api/settings               — чтение/сохранение .env (секреты маскируются)
-  POST /api/settings/test-db|test-rc|test-llm — проверки подключений
+  POST /api/settings/test-db|test-rc|test-llm|test-sqlweb|test-docsweb — проверки подключений
   POST /api/auth/login                — вход (пользователи MySQL или пароль из .env)
   POST /api/auth/logout               — выход (сброс сессии)
   GET  /api/auth/me                   — текущая сессия и режим авторизации
@@ -65,6 +65,10 @@ SECRET_KEYS = (
     "LLM_API_KEY",
     "ALERT_HTTP_TOKEN",
     "WEB_UI_PASSWORD",
+    "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD",
+    "DOCSWEB_PASSWORD",
+    "DOCSWEB_ADMIN_PASSWORD",
 )
 
 SETTING_KEYS = (
@@ -82,6 +86,21 @@ SETTING_KEYS = (
     "DB_AUTH_USERS_TABLE", "DB_AUTH_ROLES_TABLE", "DB_AUTH_ROLES_DATA_TABLE",
     "DB_AUTH_ADMIN_ROLE", "DB_AUTH_BOT_FEATURE",
     "DB_AUTH_COL_LOGIN", "DB_AUTH_COL_PASSWORD", "DB_AUTH_COL_ROLE",
+    # режим SQL-сервера Sql-web-client (sqlweb_*.py)
+    "SQLWEB_ENABLED", "SQLWEB_BASE_URL", "SQLWEB_LOGIN", "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD", "SQLWEB_SESSION_HOURS",
+    "SQLWEB_DEFAULT_CONNECTION_ID", "SQLWEB_TIMEOUT", "SQLWEB_PAGE_SIZE",
+    "SQLWEB_MAX_ROWS_IN_CHAT", "SQLWEB_CELL_LIMIT",
+    "SQLWEB_VERIFY_SSL", "SQLWEB_CA_BUNDLE",
+    "SQLWEB_LLM_ENABLED", "SQLWEB_LLM_SQL", "SQLWEB_LLM_MAX_TABLES",
+    "SQLWEB_LLM_SCHEMA_LIMIT", "SQLWEB_QUERY_PDF", "SQLWEB_PDF_ROWS_MIN",
+    "SQLWEB_SCENARIOS_ENABLED", "SQLWEB_SCENARIOS_FILE",
+    # режим документации Documentation_Editor (docsweb_*.py)
+    "DOCSWEB_ENABLED", "DOCSWEB_BASE_URL", "DOCSWEB_LOGIN",
+    "DOCSWEB_PASSWORD", "DOCSWEB_ADMIN_PASSWORD", "DOCSWEB_SESSION_HOURS",
+    "DOCSWEB_TIMEOUT", "DOCSWEB_VERIFY_SSL", "DOCSWEB_CA_BUNDLE",
+    "DOCSWEB_COMMANDS_ENABLED", "DOCSWEB_COMMANDS_FILE",
+    "DOCSWEB_LIST_LIMIT", "DOCSWEB_REV_LIMIT", "DOCSWEB_PDF_CHARS_MIN",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -130,6 +149,59 @@ ENV_DEFAULTS: dict[str, str] = {
     "DB_AUTH_COL_LOGIN": "",
     "DB_AUTH_COL_PASSWORD": "",
     "DB_AUTH_COL_ROLE": "Role",
+    # --- режим SQL-сервера Sql-web-client (sqlweb_*.py) ----------------------
+    # Дефолты задания: сервер D-0215:8000, сервисная учётка admin/admin —
+    # это начальный администратор сервера Sql-web-client (bootstrap_admin).
+    "SQLWEB_ENABLED": "true",
+    "SQLWEB_BASE_URL": "http://D-0215:8000",
+    "SQLWEB_LOGIN": "admin",
+    "SQLWEB_PASSWORD": "admin",
+    "SQLWEB_ADMIN_PASSWORD": "",
+    "SQLWEB_SESSION_HOURS": "4",
+    "SQLWEB_DEFAULT_CONNECTION_ID": "0",
+    "SQLWEB_TIMEOUT": "30",
+    "SQLWEB_PAGE_SIZE": "10",
+    "SQLWEB_MAX_ROWS_IN_CHAT": "25",
+    "SQLWEB_CELL_LIMIT": "24",
+    "SQLWEB_VERIFY_SSL": "true",
+    "SQLWEB_CA_BUNDLE": "",
+    "SQLWEB_LLM_ENABLED": "true",
+    "SQLWEB_LLM_SQL": "true",
+    "SQLWEB_LLM_MAX_TABLES": "40",
+    "SQLWEB_LLM_SCHEMA_LIMIT": "3",
+    "SQLWEB_QUERY_PDF": "true",
+    "SQLWEB_PDF_ROWS_MIN": "50",
+    "SQLWEB_SCENARIOS_ENABLED": "true",
+    "SQLWEB_SCENARIOS_FILE": "",
+    # --- режим документации Documentation_Editor (docsweb_*.py) --------------
+    # Дефолт выключен: адрес конкретного сервера документации зависит от
+    # деплоя (Documentation_Editor слушает 127.0.0.1 на свободном порте,
+    # по умолчанию 8097). Учётка admin/admin — начальный пользователь,
+    # которого создаёт мастер первого входа Documentation_Editor.
+    "DOCSWEB_ENABLED": "false",
+    "DOCSWEB_BASE_URL": "http://127.0.0.1:8097",
+    "DOCSWEB_LOGIN": "admin",
+    "DOCSWEB_PASSWORD": "admin",
+    "DOCSWEB_ADMIN_PASSWORD": "",
+    "DOCSWEB_SESSION_HOURS": "4",
+    "DOCSWEB_TIMEOUT": "30",
+    "DOCSWEB_VERIFY_SSL": "true",
+    "DOCSWEB_CA_BUNDLE": "",
+    "DOCSWEB_COMMANDS_ENABLED": "true",
+    "DOCSWEB_COMMANDS_FILE": "",
+    "DOCSWEB_LIST_LIMIT": "30",
+    "DOCSWEB_REV_LIMIT": "20",
+    "DOCSWEB_PDF_CHARS_MIN": "1200",
+}
+
+# Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
+# default в config.py, в SQL уходит пустое имя таблицы и MySQL возвращает
+# ошибку 1103 "Incorrect table name ''" (пустая строка "DB_..._TABLE="
+# появляется в .env, если очистить поле в веб-консоли и сохранить).
+# Поэтому пустое значение при чтении/сохранении заменяется дефолтом.
+TABLE_KEYS_NONEMPTY = {
+    "DB_SPEC_TABLE", "DB_PSIDATA_TABLE", "DB_PSIDATA_TEMP_TABLE",
+    "DB_SPC_MAP_TABLE", "DB_PSIDATA_MAP_TABLE", "DB_PROTOCOL_HEADER_TABLE",
 }
 
 
@@ -175,6 +247,11 @@ def get_raw_settings() -> dict[str, str]:
         elif os.environ.get(key) is not None:
             merged[key] = str(os.environ[key]).strip()
         else:
+            merged[key] = ENV_DEFAULTS.get(key, "")
+    # имена таблиц с пустым значением показываем как дефолт:
+    # пустое имя таблицы в SQL недопустимо (MySQL 1103)
+    for key in TABLE_KEYS_NONEMPTY:
+        if not merged.get(key):
             merged[key] = ENV_DEFAULTS.get(key, "")
     return merged
 
@@ -222,8 +299,21 @@ def save_settings(updates: dict[str, str],
                 os.environ[key] = incoming.strip()
         elif key in updates:
             val = str(updates[key]).strip()
+            # пустое имя таблицы заменяем дефолтом: иначе после очистки
+            # поля в .env уходит строка "DB_..._TABLE=", и бот падает
+            # с MySQL 1103 "Incorrect table name ''"
+            if key in TABLE_KEYS_NONEMPTY and not val:
+                val = ENV_DEFAULTS.get(key, "")
             next_env[key] = val
             os.environ[key] = val
+
+    # самолечение уже записанных пустых имён таблиц: если в .env была
+    # строка "DB_..._TABLE=", при очередном сохранении она заменяется
+    # дефолтом и os.environ синхронизируется
+    for key in TABLE_KEYS_NONEMPTY:
+        if not (next_env.get(key) or "").strip():
+            next_env[key] = ENV_DEFAULTS.get(key, "")
+            os.environ[key] = next_env[key]
 
     lines: list[str] = [
         "# Конфигурация RocketBot (управляется через веб-консоль / .env)",
@@ -623,6 +713,21 @@ def create_app(manager: BotManager) -> FastAPI:
         clear: dict[str, bool] = {
             sk: bool(clear_secrets.get(sk)) for sk in SECRET_KEYS}
         save_settings(updates, clear)
+        # сервисный клиент Sql-web-client строится из настроек один раз:
+        # после правки SQLWEB_* сбрасываем, чтобы новая учётка/адрес
+        # подхватились без перезапуска (см. sqlweb_service.drop_client)
+        try:
+            import sqlweb_service
+            sqlweb_service.drop_client()
+            sqlweb_service.reset_limits_cache()
+        except Exception:                                # noqa: BLE001
+            pass
+        # клиент Documentation_Editor — тот же принцип (docsweb_* в .env)
+        try:
+            import docsweb_service
+            docsweb_service.drop_client()
+        except Exception:                                # noqa: BLE001
+            pass
         manager.append_log("SYSTEM", "settings",
                            "Конфигурация .env обновлена через веб-консоль")
         return {"ok": True, "requiresRestart": True, **get_masked_settings()}
@@ -683,6 +788,116 @@ def create_app(manager: BotManager) -> FastAPI:
             return {"ok": False,
                     "latencyMs": int((time.monotonic() - started) * 1000),
                     "error": str(e)}
+
+    @app.post("/api/settings/test-sqlweb")
+    async def test_sqlweb(payload: dict = Body(default={})):
+        """Проверка сервера Sql-web-client (SQL-режим бота).
+
+        Шаги: GET /api/health (без входа) -> вход сервисной учёткой
+        -> список подключений -> мягкий выход. Значения берутся из формы
+        консоли (body.values), пароль — из body, иначе из .env (маскируется,
+        поэтому в форме пусто — берётся сохранённый/дефолт admin).
+        """
+        raw = get_raw_settings()
+        body = payload.get("values") or {}
+        base_url = str(body.get("SQLWEB_BASE_URL")
+                       or raw.get("SQLWEB_BASE_URL") or "").strip()
+        login = str(body.get("SQLWEB_LOGIN")
+                    or raw.get("SQLWEB_LOGIN") or "").strip() or "admin"
+        # секрет в форме пуст (маскируется): пустое поле = сохранённое значение
+        password = str(body.get("SQLWEB_PASSWORD") or "").strip() \
+            or str(raw.get("SQLWEB_PASSWORD") or "").strip() or "admin"
+        if not _valid_http_url(base_url):
+            return {"ok": False, "latencyMs": 0,
+                    "error": "Некорректный SQLWEB_BASE_URL (нужен http://...)"}
+        try:
+            timeout = float(str(body.get("SQLWEB_TIMEOUT")
+                                or raw.get("SQLWEB_TIMEOUT") or "8") or 8.0)
+        except ValueError:
+            timeout = 8.0
+        timeout = min(max(timeout, 3.0), 15.0)
+        started = time.monotonic()
+        import sqlweb_client
+        try:
+            client = sqlweb_client.SqlWebClient(base_url, login, password,
+                                                timeout=timeout)
+            health = client.health()                 # без авторизации
+            try:
+                conns = client.connections()          # вход + список
+            except sqlweb_client.SqlWebError:
+                conns = []
+            role = str((client.user or {}).get("role") or "?")
+            client.logout()                           # мягко, ошибки игнорируются
+            return {
+                "ok": True,
+                "latencyMs": int((time.monotonic() - started) * 1000),
+                "info": (f"сервер v{health.get('version') or '?'} "
+                         f"(env: {health.get('app_env') or '?'}); вход "
+                         f"{login} (роль {role}); подключений: {len(conns)}"),
+            }
+        except sqlweb_client.SqlWebError as e:
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": f"{type(e).__name__}: {e}"}
+
+    @app.post("/api/settings/test-docsweb")
+    async def test_docsweb(payload: dict = Body(default={})):
+        """Проверка сервера Documentation_Editor (режим документации бота).
+
+        Шаги: GET /api/health (без входа) -> вход сервисной учёткой
+        (cookie-сеанс) -> список программ -> мягкий выход. Значения
+        берутся из формы консоли (body.values), пароль — из body, иначе
+        из .env (маскируется, поэтому в форме пусто — берётся
+        сохранённое/дефолтное значение).
+        """
+        raw = get_raw_settings()
+        body = payload.get("values") or {}
+        base_url = str(body.get("DOCSWEB_BASE_URL")
+                       or raw.get("DOCSWEB_BASE_URL") or "").strip()
+        login = str(body.get("DOCSWEB_LOGIN")
+                    or raw.get("DOCSWEB_LOGIN") or "").strip() or "admin"
+        # секрет в форме пуст (маскируется): пустое поле = сохранённое значение
+        password = str(body.get("DOCSWEB_PASSWORD") or "").strip() \
+            or str(raw.get("DOCSWEB_PASSWORD") or "").strip() or "admin"
+        if not _valid_http_url(base_url):
+            return {"ok": False, "latencyMs": 0,
+                    "error": "Некорректный DOCSWEB_BASE_URL (нужен http://...)"}
+        try:
+            timeout = float(str(body.get("DOCSWEB_TIMEOUT")
+                                or raw.get("DOCSWEB_TIMEOUT") or "8") or 8.0)
+        except ValueError:
+            timeout = 8.0
+        timeout = min(max(timeout, 3.0), 15.0)
+        started = time.monotonic()
+        import docsweb_client
+        try:
+            client = docsweb_client.DocsWebClient(base_url, login, password,
+                                                  timeout=timeout)
+            health = client.health()                 # без авторизации
+            programs = client.programs()              # вход + список
+            user = (client.user or {}).get("Login") or login
+            role = str((client.user or {}).get("Role") or "?")
+            client.logout()                           # мягко, ошибки игнорируются
+            db_state = str(health.get("database") or "?")
+            return {
+                "ok": True,
+                "latencyMs": int((time.monotonic() - started) * 1000),
+                "info": (f"сервер v{health.get('version') or '?'} "
+                         f"(база: {db_state}); вход {user} (роль {role}); "
+                         f"программ: {len(programs)}"),
+            }
+        except docsweb_client.DocsWebError as e:
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": f"{type(e).__name__}: {e}"}
 
     # ------------------------------------------------------------ websocket
     @app.websocket("/ws")

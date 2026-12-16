@@ -638,12 +638,65 @@ const SETTINGS_SCHEMA = [
     ["DB_USER", "Пользователь (DB_USER)"],
     ["DB_PASSWORD", "Пароль (DB_PASSWORD)", "secret"],
     ["DB_SPEC_TABLE", "Таблица спецификаций (DB_SPEC_TABLE)"],
+    ["DB_PSIDATA_TABLE", "Таблица psidata (DB_PSIDATA_TABLE)"],
+    ["DB_PSIDATA_TEMP_TABLE", "Таблица температур (DB_PSIDATA_TEMP_TABLE)"],
+    ["DB_SPC_MAP_TABLE", "Таблица spc_map (DB_SPC_MAP_TABLE)"],
+    ["DB_PSIDATA_MAP_TABLE", "Таблица psidata_map (DB_PSIDATA_MAP_TABLE)"],
+    ["DB_PROTOCOL_HEADER_TABLE", "Таблица заголовков протоколов (DB_PROTOCOL_HEADER_TABLE)"],
   ]},
   { legend: "LLM (AI-разбор команд)", fields: [
     ["LLM_ENABLED", "Включён true/false (LLM_ENABLED)"],
     ["LLM_BASE_URL", "OpenAI-совместимый API (LLM_BASE_URL)"],
     ["LLM_MODEL", "Модель (LLM_MODEL)"],
     ["LLM_API_KEY", "API-ключ (LLM_API_KEY)", "secret"],
+    ["LLM_TIMEOUT", "Таймаут запроса, сек (LLM_TIMEOUT)"],
+    ["LLM_TEMPERATURE", "Температура 0..1 (LLM_TEMPERATURE)"],
+    ["LLM_MAX_TOKENS", "Макс. токенов ответа (LLM_MAX_TOKENS)"],
+  ]},
+  { legend: "SQL-режим: сервер Sql-web-client", fields: [
+    ["SQLWEB_ENABLED", "Режим включён true/false (SQLWEB_ENABLED)"],
+    ["SQLWEB_BASE_URL", "Адрес сервера, по умолчанию http://D-0215:8000 (SQLWEB_BASE_URL)"],
+    ["SQLWEB_LOGIN", "Сервисный логин, по умолчанию admin (SQLWEB_LOGIN)"],
+    ["SQLWEB_PASSWORD", "Сервисный пароль, по умолчанию admin (SQLWEB_PASSWORD)", "secret"],
+    ["SQLWEB_ADMIN_PASSWORD", "Запасной пароль входа в режим без БД (SQLWEB_ADMIN_PASSWORD)", "secret"],
+    ["SQLWEB_SESSION_HOURS", "Жизнь сессии SQL-режима, ч (SQLWEB_SESSION_HOURS)"],
+    ["SQLWEB_DEFAULT_CONNECTION_ID", "Подключение по умолчанию, 0 = спросить (SQLWEB_DEFAULT_CONNECTION_ID)"],
+    ["SQLWEB_TIMEOUT", "Таймаут HTTP-запросов, сек (SQLWEB_TIMEOUT)"],
+    ["SQLWEB_VERIFY_SSL", "Проверка SSL true/false (SQLWEB_VERIFY_SSL)"],
+    ["SQLWEB_CA_BUNDLE", "CA-бандл (SQLWEB_CA_BUNDLE)"],
+  ]},
+  { legend: "SQL-режим: вывод в чате", fields: [
+    ["SQLWEB_PAGE_SIZE", "Строк на страницу просмотра (SQLWEB_PAGE_SIZE)"],
+    ["SQLWEB_MAX_ROWS_IN_CHAT", "Макс. строк превью в чате (SQLWEB_MAX_ROWS_IN_CHAT)"],
+    ["SQLWEB_CELL_LIMIT", "Ширина ячейки таблицы, симв. (SQLWEB_CELL_LIMIT)"],
+  ]},
+  { legend: "SQL-режим: LLM-помощники и PDF", fields: [
+    ["SQLWEB_LLM_ENABLED", "LLM-разбор фраз (отключаемо) (SQLWEB_LLM_ENABLED)"],
+    ["SQLWEB_LLM_SQL", "LLM пишет SQL по `sql ai` (отключаемо) (SQLWEB_LLM_SQL)"],
+    ["SQLWEB_LLM_MAX_TABLES", "Имён таблиц в контексте LLM (SQLWEB_LLM_MAX_TABLES)"],
+    ["SQLWEB_LLM_SCHEMA_LIMIT", "Структур таблиц в контексте LLM (SQLWEB_LLM_SCHEMA_LIMIT)"],
+    ["SQLWEB_QUERY_PDF", "Большие выборки PDF-файлом (SQLWEB_QUERY_PDF)"],
+    ["SQLWEB_PDF_ROWS_MIN", "Порог строк для PDF (SQLWEB_PDF_ROWS_MIN)"],
+  ]},
+  { legend: "SQL-режим: сценарии, графики, статистика", fields: [
+    ["SQLWEB_SCENARIOS_ENABLED", "Сценарии/графики/статистика включены (SQLWEB_SCENARIOS_ENABLED)"],
+    ["SQLWEB_SCENARIOS_FILE", "Файл хранилища сценариев, пусто = data/sqlweb_scenarios.json (SQLWEB_SCENARIOS_FILE)"],
+  ]},
+  { legend: "Режим документации: сервер Documentation_Editor", fields: [
+    ["DOCSWEB_ENABLED", "Режим включён true/false (DOCSWEB_ENABLED)"],
+    ["DOCSWEB_BASE_URL", "Адрес сервера, по умолчанию http://127.0.0.1:8097 (DOCSWEB_BASE_URL)"],
+    ["DOCSWEB_LOGIN", "Сервисный логин, по умолчанию admin (DOCSWEB_LOGIN)"],
+    ["DOCSWEB_PASSWORD", "Сервисный пароль, по умолчанию admin (DOCSWEB_PASSWORD)", "secret"],
+    ["DOCSWEB_ADMIN_PASSWORD", "Запасной пароль входа в режим без БД (DOCSWEB_ADMIN_PASSWORD)", "secret"],
+    ["DOCSWEB_SESSION_HOURS", "Жизнь сессии режима документации, ч (DOCSWEB_SESSION_HOURS)"],
+    ["DOCSWEB_TIMEOUT", "Таймаут HTTP-запросов, сек (DOCSWEB_TIMEOUT)"],
+    ["DOCSWEB_VERIFY_SSL", "Проверка SSL true/false (DOCSWEB_VERIFY_SSL)"],
+    ["DOCSWEB_CA_BUNDLE", "CA-бандл (DOCSWEB_CA_BUNDLE)"],
+    ["DOCSWEB_LIST_LIMIT", "Статей/записей в списках в чате (DOCSWEB_LIST_LIMIT)"],
+    ["DOCSWEB_REV_LIMIT", "Ревизий в списке в чате (DOCSWEB_REV_LIMIT)"],
+    ["DOCSWEB_PDF_CHARS_MIN", "Порог символов текста для PDF (DOCSWEB_PDF_CHARS_MIN)"],
+    ["DOCSWEB_COMMANDS_ENABLED", "Сохранённые команды включены (DOCSWEB_COMMANDS_ENABLED)"],
+    ["DOCSWEB_COMMANDS_FILE", "Файл хранилища команд, пусто = data/docsweb_commands.json (DOCSWEB_COMMANDS_FILE)"],
   ]},
   { legend: "Прочее", fields: [
     ["BOT_REPORTS_DIR", "Папка PDF-отчётов (BOT_REPORTS_DIR)"],
@@ -740,6 +793,8 @@ async function showSettingsResult(fn) {
 $("#btn-test-db").onclick = () => showSettingsResult(() => post("/api/settings/test-db", { values: collectSettings().values }));
 $("#btn-test-rc").onclick = () => showSettingsResult(() => post("/api/settings/test-rc", { values: collectSettings().values }));
 $("#btn-test-llm").onclick = () => showSettingsResult(() => post("/api/settings/test-llm", { values: collectSettings().values }));
+$("#btn-test-sqlweb").onclick = () => showSettingsResult(() => post("/api/settings/test-sqlweb", { values: collectSettings().values }));
+$("#btn-test-docsweb").onclick = () => showSettingsResult(() => post("/api/settings/test-docsweb", { values: collectSettings().values }));
 
 /* ------------------------------------------------------------- statusbar */
 function renderStatusbar(h) {

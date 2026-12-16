@@ -510,6 +510,21 @@ class BotManager:
             lines.append("LLM (AI-разбор команд): отключён "
                          "(LLM_ENABLED=false) — только детерминированный парсер")
 
+        if SETTINGS.docsweb_enabled:
+            lines.append(f"Режим документации (Documentation_Editor): "
+                         f"{SETTINGS.docsweb_base_url}")
+            try:
+                import docsweb_client
+                dwc = docsweb_client.get_client()
+                health = dwc.health()
+                lines.append(f"  OK: сервер v{health.get('version') or '?'}"
+                             f", база: {health.get('database') or '?'}")
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"  WARN: {e}")
+        else:
+            lines.append("Режим документации (Documentation_Editor): "
+                         "отключён (DOCSWEB_ENABLED=false)")
+
         level = "INFO" if ok else "WARNING"
         self.append_log(level, "diagnostics",
                         "Проверка окружения завершена ("
