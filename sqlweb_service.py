@@ -786,6 +786,39 @@ def _llm_gen_enabled() -> bool:
     return bool(SETTINGS.llm_enabled and SETTINGS.sqlweb_llm_sql)
 
 
+def _ai_generate(user_id: int, num: Optional[int], phrase: str,
+                 database: str = "", usage: str = "sql ai") -> dict:
+    """Общая часть `sql ai` / `sql показать`: сессия, схема, LLM -> SQL.
+
+    Ничего не выполняет. Возвращает {'ok': True, 'sql', 'notes', 'conn'}
+    либо {'ok': False, 'msg': подсказка или ошибка}.
+    """
+    sess = require_session(user_id)
+    if not _llm_gen_enabled():
+        return {"ok": False, "msg": "Генерация SQL через LLM выключена "
+                "(SQLWEB_LLM_SQL=false)."}
+    phrase = (phrase or "").strip()
+    if not phrase:
+        return {"ok": False, "msg": f"Опишите запрос: `{usage} <что выбрать>` — "
+                "например `sql ai 10 последних строк psidata по id`."}
+    conn, err = resolve_connection(sess, num)
+    if err:
+        return {"ok": False, "msg": err}
+    conn_id = int(conn["id"])
+    try:
+        tables = client().tables(conn_id, database=database)
+    except SqlWebError as e:
+        return {"ok": False, "msg": f"[ERR] {e}"}
+    sess["conn_id"] = conn_id
+    schema = _schema_context(conn_id, tables, phrase, database)
+    gen = sqlweb_llm.generate_sql(phrase, conn, schema)
+    if not gen.get("ok"):
+        return {"ok": False, "msg": gen.get("msg")
+                or "LLM не смогла составить SQL."}
+    return {"ok": True, "sql": str(gen["sql"]),
+            "notes": str(gen.get("notes") or "").strip(), "conn": conn}
+
+
 def _schema_context(conn_id: int, tables: list[dict], phrase: str,
                     database: str) -> str:
     """Схема для LLM: имена таблиц + колонки упомянутых во фразе.
@@ -841,30 +874,12 @@ def op_ai_sql(user_id: int, num: Optional[int], phrase: str,
     изменяющие операторы — через обычный диалог подтверждения «да»/«отмена».
     Сгенерированный SQL всегда показывается в чате.
     """
-    sess = require_session(user_id)
-    if not _llm_gen_enabled():
-        return {"ok": False, "msg": "Генерация SQL через LLM выключена "
-                "(SQLWEB_LLM_SQL=false)."}
-    phrase = (phrase or "").strip()
-    if not phrase:
-        return {"ok": False, "msg": "Опишите запрос: `sql ai <что выбрать>` — "
-                "например `sql ai 10 последних строк psidata по id`."}
-    conn, err = resolve_connection(sess, num)
-    if err:
-        return {"ok": False, "msg": err}
-    conn_id = int(conn["id"])
-    try:
-        tables = client().tables(conn_id, database=database)
-    except SqlWebError as e:
-        return {"ok": False, "msg": f"[ERR] {e}"}
-    sess["conn_id"] = conn_id
-    schema = _schema_context(conn_id, tables, phrase, database)
-    gen = sqlweb_llm.generate_sql(phrase, conn, schema)
+    gen = _ai_generate(user_id, num, phrase, database)
     if not gen.get("ok"):
-        return {"ok": False, "msg": gen.get("msg")
-                or "LLM не смогла составить SQL."}
-    sql = str(gen["sql"])
-    notes = str(gen.get("notes") or "").strip()
+        return gen
+    sql = gen["sql"]
+    notes = gen["notes"]
+    phrase = (phrase or "").strip()
     head = (f"SQL по фразе «{phrase[:200]}»:\n```sql\n{sql}\n```"
             + (f"\nЗаметка: {notes}" if notes else ""))
     # выполнение через обычный конвейер: SELECT сразу, изменения — confirm
@@ -878,6 +893,29 @@ def op_ai_sql(user_id: int, num: Optional[int], phrase: str,
     res["msg"] = head + "\n\n" + str(res.get("msg") or "")
     res["ai_sql"] = sql
     return res
+
+
+def op_ai_sql_show(user_id: int, num: Optional[int], phrase: str,
+                   database: str = "") -> dict:
+    """`sql показать <фраза>`: LLM пишет SQL, бот выводит его в чат.
+
+    SQL только выводится в чат — НЕ выполняется: удобно проверить
+    написанный LLM запрос перед запуском. Выполнить его можно командой
+    `sql запрос <SQL>` или той же фразой с выполнением: `sql ai <фраза>`.
+    """
+    gen = _ai_generate(user_id, num, phrase, database,
+                       usage="sql показать")
+    if not gen.get("ok"):
+        return gen
+    sql = gen["sql"]
+    notes = gen["notes"]
+    phrase = (phrase or "").strip()
+    msg = (f"SQL по фразе «{phrase[:200]}» (сгенерирован LLM, "
+           f"не выполнен):\n```sql\n{sql}\n```"
+           + (f"\nЗаметка: {notes}" if notes else "")
+           + "\nВыполнить: `sql запрос <SQL>` — или той же фразой "
+             "с выполнением: `sql ai <фраза>`.")
+    return {"ok": True, "msg": msg, "ai_sql": sql}
 
 
 def op_script(user_id: int, num: Optional[int], sql: str, database: str = "",
@@ -1157,6 +1195,9 @@ SQLWEB_HELP = """*Режим SQL-сервера* — управление Sql-we
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его;
     SELECT сразу, изменяющие операторы — после подтверждения
     (выключатель SQLWEB_LLM_SQL)
+  • `sql показать <описание>` — LLM напишет SQL по фразе и выведет его
+    в чат БЕЗ выполнения — проверка запроса перед запуском
+    (тот же выключатель SQLWEB_LLM_SQL)
   • обычные фразы вошедшего администратора («покажи таблицы»,
     «структура psidata») бот переводит в команды режима
     (выключатель SQLWEB_LLM_ENABLED)

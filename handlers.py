@@ -55,6 +55,8 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
     данные, SQL, экспорт. Вход `sql вход <логин> <пароль>` — только роль «Администратор»
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его
     (SELECT сразу, изменения — после подтверждения; SQLWEB_LLM_SQL)
+  • `sql показать <описание>` — LLM напишет SQL по фразе и выведет его
+    в чат без выполнения — проверка запроса перед запуском
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -938,6 +940,9 @@ class CommandHandler:
             return S.op_script(user_id, num, str(params.get("sql") or ""))
         if cmd == "nl_sql":
             return S.op_ai_sql(user_id, num, str(params.get("phrase") or ""))
+        if cmd == "nl_sql_show":
+            return S.op_ai_sql_show(user_id, num,
+                                   str(params.get("phrase") or ""))
         if cmd == "insert":
             return S.op_insert(user_id, num,
                                table=str(params.get("table") or ""),

@@ -685,6 +685,8 @@ _SQLWEB_CMDS = {
     "экспорт": "export", "выгрузить": "export", "export": "export",
     "ai": "nl_sql", "ии": "nl_sql", "llm": "nl_sql", "нл": "nl_sql",
     "напиши": "nl_sql",
+    "показать": "nl_sql_show", "покажи": "nl_sql_show",
+    "показ": "nl_sql_show", "show": "nl_sql_show",
 }
 
 
@@ -757,11 +759,13 @@ def parse_sqlweb(text: str) -> Optional[dict]:
     if cmd in ("help", "logout", "who", "server", "connections"):
         return {"intent": "sqlweb", "params": p}
 
-    if cmd == "nl_sql":
-        # `sql ai <фраза>` — LLM сама пишет SQL по описанию (см.
-        # sqlweb_service.op_ai_sql). Разбирается ДО номера подключения:
-        # фраза может начинаться с числа («10 последних строк …»).
-        p["phrase"] = body.strip()
+    if cmd in ("nl_sql", "nl_sql_show"):
+        # `sql ai <фраза>` — LLM сама пишет SQL по описанию и выполняет его
+        # (см. sqlweb_service.op_ai_sql); `sql показать <фраза>` — то же, но
+        # SQL только выводится в чат, без выполнения (op_ai_sql_show).
+        # Обе разбираются ДО номера подключения: фраза может начинаться
+        # с числа («10 последних строк …»).
+        p["phrase"] = body
         return {"intent": "sqlweb", "params": p}
 
     if cmd == "login":
