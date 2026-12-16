@@ -99,6 +99,20 @@ def fetchone(sql: str, params: Optional[dict] = None) -> Optional[dict]:
     return rows[0] if rows else None
 
 
+def execute_write(sql: str, params: Optional[dict] = None) -> int:
+    """INSERT/UPDATE/DELETE/DDL с автокоммитом; число затронутых строк.
+
+    Для сервисов, которые пишут в собственные таблицы бота
+    (command_service: сохранённые команды и категории). Бросает
+    ConnectionError при недоступной БД (как fetchall).
+    """
+    engine = get_engine()
+    if engine is None:
+        raise ConnectionError("БД недоступна (проверьте DB_URL)")
+    with engine.begin() as conn:
+        return conn.execute(text(sql), params or {}).rowcount
+
+
 def db_error(e: Exception) -> dict:
     """Стандартный ответ-ошибка для сервисов."""
     log.warning("DB: %s", e)

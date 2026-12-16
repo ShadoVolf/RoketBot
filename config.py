@@ -118,6 +118,14 @@ class Settings:
     protocol_header_table: str = _get_table(
         "DB_PROTOCOL_HEADER_TABLE", "psi_measure_protokol_id")
 
+    # --- Сохранённые команды (сценарии SQL) бота -----------------------------
+    # Команды хранятся в производственной MySQL (та же БД, что и данные):
+    # bot_commands — сами команды, bot_command_categories — справочник
+    # категорий (категория создаётся автоматически при сохранении команды).
+    bot_commands_table: str = _get_table("DB_BOT_COMMANDS_TABLE", "bot_commands")
+    bot_categories_table: str = _get_table(
+        "DB_BOT_CATEGORIES_TABLE", "bot_command_categories")
+
     # --- Веб-консоль (Web UI) ------------------------------------------------
     # Собственный HTTP-сервер консоли запускается автоматически вместе с ботом
     # (main.py / rocketbot.exe). Выключить: WEB_UI_ENABLED=false

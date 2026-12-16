@@ -433,3 +433,81 @@ def authenticate_admin(username: str, password: str) -> dict:
                             "фолбэк на SQLWEB_ADMIN_PASSWORD", e)
                 return _authenticate_admin_env(username, password, notice=str(e))
     return _authenticate_admin_env(username, password)
+
+
+# ------------------------------------- вход для сохранённых команд (роли)
+def _authenticate_any_role_db(engine, username: str, password: str) -> dict:
+    """Проверка по таблице пользователей: ЛЮБАЯ роль (для `вход` в чате).
+
+    В отличие от _authenticate_admin_db роль не ограничена: команды уровня
+    «Доступ» проверяются по ролям, сохранённым в самой команде. Роль из
+    users_roles_id; без роли вход не проходит (нечего проверять).
+    """
+    env = _auth_env()
+    with engine.connect() as conn:
+        users_table = env["users_table"]
+        columns = _table_columns(conn, users_table)
+        if not columns and users_table.lower() != "users":
+            users_table = "users"
+            columns = _table_columns(conn, users_table)
+        if not columns:
+            raise AuthUnavailable(
+                f"Таблица пользователей {env['users_table']!r} не найдена в БД")
+        login_col = _pick_column(columns, env["col_login"], _LOGIN_CANDIDATES)
+        password_col = _pick_column(columns, env["col_password"],
+                                    _PASSWORD_CANDIDATES)
+        role_col = _pick_column(columns, env["col_role"], _ROLE_CANDIDATES)
+        if not login_col or not password_col:
+            raise AuthUnavailable(
+                f"В таблице {users_table!r} не найдены колонки логина/пароля "
+                "(задайте DB_AUTH_COL_LOGIN / DB_AUTH_COL_PASSWORD в .env)")
+        row = conn.execute(
+            text(f"SELECT * FROM `{users_table}` "
+                 f"WHERE `{login_col}` = :login LIMIT 1"),
+            {"login": username}).mappings().first()
+        if row is None or not _verify_password(str(row[password_col] or ""),
+                                               password):
+            return {"ok": False, "error": "Неверный логин или пароль"}
+        if role_col is None:
+            raise AuthUnavailable(
+                f"В таблице {users_table!r} не найдена колонка роли "
+                "(задайте DB_AUTH_COL_ROLE в .env)")
+        role_id = row[role_col]
+        if role_id in (None, ""):
+            return {"ok": False,
+                    "error": "У пользователя не указана роль — вход для "
+                             "команд недоступен"}
+        role_name = _resolve_role_name(conn, env, role_id)
+        return {"ok": True, "mode": "db", "username": username,
+                "role": role_name or str(role_id)}
+
+
+def authenticate_any_role(username: str, password: str) -> dict:
+    """Вход для сохранённых команд с доступом по роли (`вход` в чате).
+
+    Как authenticate_admin, но роль ЛЮБАЯ: проверка прав делается по списку
+    ролей самой команды (command_service). Фолбэк без БД — общий пароль
+    SQLWEB_ADMIN_PASSWORD из .env, роль «Администратор (локальный доступ)».
+
+    Возвращает {'ok': True, 'mode': 'db'|'env', 'username', 'role'} или
+    {'ok': False, 'error': ...}. Пароль никуда не пишется.
+    """
+    username = (username or "").strip()[:128]
+    password = password or ""
+    if not username or not password:
+        return {"ok": False,
+                "error": "Укажите логин и пароль: вход <логин> <пароль>"}
+    if SETTINGS.db_url.startswith("mysql"):
+        engine = db.get_engine()
+        if engine is not None:
+            try:
+                return _authenticate_any_role_db(engine, username, password)
+            except AuthUnavailable as e:
+                log.warning("Вход для команд: схема авторизации недоступна "
+                            "(%s) — фолбэк на SQLWEB_ADMIN_PASSWORD", e)
+                return _authenticate_admin_env(username, password, notice=str(e))
+            except Exception as e:  # noqa: BLE001
+                log.warning("Вход для команд: ошибка авторизации через БД: %s "
+                            "— фолбэк на SQLWEB_ADMIN_PASSWORD", e)
+                return _authenticate_admin_env(username, password, notice=str(e))
+    return _authenticate_admin_env(username, password)
