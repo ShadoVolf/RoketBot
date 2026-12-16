@@ -480,6 +480,13 @@ def parse(text: str) -> Optional[dict]:
     if sqlweb is not None:
         return sqlweb
 
+    # --- режим документации (Documentation_Editor): префикс «док …» --------
+    # Сразу после SQL-режима: тот же принцип — строгий синтаксис, не гоняем
+    # через LLM-фолбэк.
+    docsweb = parse_docsweb(t)
+    if docsweb is not None:
+        return docsweb
+
     if _HELP_RE.match(low):
         return {"intent": "help", "params": {}}
 
@@ -1081,3 +1088,313 @@ def parse_sqlweb(text: str) -> Optional[dict]:
         return {"intent": "sqlweb", "params": p}
 
     return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+
+# ==========================================================================
+# Режим документации (Documentation_Editor): грамматика команд с префиксом
+# «док …». Обработчик — handlers._do_docsweb; права — docsweb_service (роль
+# «Администратор» + пароль). Параметры интента docsweb: {'cmd': str, ...}.
+# ==========================================================================
+
+# префикс «док» / «docs» / «документация» (в других командах бота слово
+# «док» не встречается, конфликтов нет)
+_DOCS_PREFIX_RE = re.compile(
+    r"^(?:док|docs?|документация)\s*$|^(?:док|docs?|документация)\s+(.+)$",
+    re.I | re.S)
+# первый токен команды
+_DOCS_CMD_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]+)\s*(.*)$", re.S)
+# вид документации: техническая/пользовательская/tech/user
+_DOCS_KIND_TECH_RE = re.compile(r"\b(?:техническ\w*|tech)\b", re.I)
+_DOCS_KIND_USER_RE = re.compile(r"\b(?:пользовательск\w*|user)\b", re.I)
+
+# слово команды -> каноническое имя cmd
+_DOCSWEB_CMDS = {
+    "help": "help", "справка": "help", "?": "help",
+    "вход": "login", "войти": "login", "login": "login",
+    "выход": "logout", "выйти": "logout", "logout": "logout",
+    "exit": "logout",
+    "кто": "who", "who": "who", "whoami": "who",
+    "сервер": "server", "статус": "server", "server": "server",
+    "health": "server", "healthcheck": "server",
+    "программы": "programs", "программ": "programs",
+    "программа": "programs", "programs": "programs",
+    "статьи": "docs", "статей": "docs", "docs": "docs",
+    "статья": "doc", "статью": "doc", "doc": "doc",
+    "поиск": "search", "найти": "search", "search": "search",
+    "ревизии": "revisions", "ревизия": "revision",
+    "revisions": "revisions",
+    "история": "history",
+    "экспорт": "export", "выгрузить": "export", "export": "export",
+    "создать": "create", "новая": "create", "create": "create",
+    "изменить": "update", "обновить": "update", "update": "update",
+    "edit": "update",
+    "удалить": "delete", "delete": "delete", "del": "delete",
+    "вернуть": "restore", "восстановить": "restore", "restore": "restore",
+    # сохранённые команды: `док команда…` / список `док команды`
+    "команда": "command", "command": "command",
+    "команды": "command_list",
+}
+
+
+def _docsweb_norm_kind(text: str) -> Optional[str]:
+    """«техническая»/«пользовательская» -> 'tech'/'user' (или None)."""
+    if _DOCS_KIND_TECH_RE.search(text or ""):
+        return "tech"
+    if _DOCS_KIND_USER_RE.search(text or ""):
+        return "user"
+    return None
+
+
+def mask_docsweb_password(text: str) -> str:
+    """Спрятать пароль из «док вход <логин> <пароль>» (логи, телеметрия).
+
+    Пароль — весь остаток строки (может содержать пробелы). Команды без
+    пароля и любой другой текст возвращаются без изменений.
+    """
+    if not text:
+        return text
+    m = re.search(
+        r"""(?i)\b(?:док|docs?|документация)\s+"""
+        r"""(?:вход|войти|login)\s+"""
+        r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
+        text)
+    if not m:
+        return text
+    return text[:m.start(2)] + "***"
+
+
+# подкоманды `док команда …`
+_DOCS_CMD_CREATE_RE = re.compile(
+    r"^(?:создать|сохранить|create|new|add|обновить|update)\s+(.+)$",
+    re.I | re.S)
+_DOCS_CMD_DEL_RE = re.compile(
+    r"^(?:удалить|delete|del|rm)\s+(.+)$", re.I | re.S)
+_DOCS_CMD_SHOW_RE = re.compile(
+    r"^(?:показать|покажи|смотреть|show|info)\s+(.+)$", re.I | re.S)
+
+
+def _parse_docsweb_command(body: str) -> dict:
+    """Разбор `док команда …` (cmd=command / command_list)."""
+    body = (body or "").strip()
+    if not body or body.lower() in ("список", "list"):
+        return {"intent": "docsweb", "params": {"cmd": "command_list"}}
+
+    m = _DOCS_CMD_CREATE_RE.match(body)
+    if m:
+        # имя — первый токен, остаток — тело команды (с $параметрами)
+        name, command = _sqlweb_table_token(m.group(1))
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_create", "name": name,
+            "command": (command or "").strip()}}
+
+    m = _DOCS_CMD_DEL_RE.match(body)
+    if m:
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_delete", "name": m.group(1).strip()}}
+
+    m = _DOCS_CMD_SHOW_RE.match(body)
+    if m:
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_show", "name": m.group(1).strip()}}
+
+    # `док команда <имя> [значения…]` — запуск сохранённой команды
+    name, args = _sqlweb_table_token(body)
+    return {"intent": "docsweb", "params": {
+        "cmd": "command_run", "name": name, "args": args.strip()}}
+
+
+# пары «ключ=значение» для `док создать/изменить` («текст=…» — до конца
+# строки, может содержать пробелы)
+_DOCS_PAIR_TEXT_RE = re.compile(
+    r"\b(?:текст|text|содержимое|content)\s*[=:]\s*(.*)$", re.I | re.S)
+_DOCS_PAIR_KV_RE = re.compile(r"\b([A-Za-zА-Яа-яЁё_]+)\s*[=:]\s*"
+                              r"([^\s;]+)", re.I)
+
+
+def _docsweb_pairs(body: str) -> tuple[dict, str]:
+    """Пары «ключ=значение» из остатка: (dict, заголовок-текст до пар).
+
+    «текст=…»/«содержимое=…» — спец-пара: значение до конца строки
+    (текст статьи с пробелами). Остальные пары — одиночные токены.
+    """
+    text_val: Optional[str] = None
+    head = body
+    m = _DOCS_PAIR_TEXT_RE.search(body or "")
+    if m:
+        text_val = m.group(1).strip().strip('"\'')
+        head = body[:m.start()]
+    args: dict = {}
+    for pm in _DOCS_PAIR_KV_RE.finditer(head):
+        key = pm.group(1).lower()
+        val = pm.group(2).strip().strip('"\'')
+        args[key] = val
+    if text_val is not None:
+        args["content"] = text_val
+    return args, head.strip()
+
+
+def parse_docsweb(text: str) -> Optional[dict]:
+    """Команды режима документации (префикс «док …») -> intent 'docsweb'.
+
+    Возвращает None, если сообщение не начинается с «док»/«docs»/
+    «документация» — тогда parse() разбирает его как обычную команду бота.
+    """
+    if not text:
+        return None
+    m = _DOCS_PREFIX_RE.match(text.strip())
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+
+    cm = _DOCS_CMD_RE.match(rest)
+    if not cm:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+    word = cm.group(1).lower()
+    body = (cm.group(2) or "").strip()
+
+    cmd = _DOCSWEB_CMDS.get(word)
+    if cmd is None:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+
+    p: dict = {"cmd": cmd}
+
+    if cmd in ("help", "logout", "who", "server"):
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "login":
+        # Логин в кавычках может содержать пробелы; пароль — остаток
+        # строки и тоже может содержать пробелы (как в `sql вход`).
+        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        if quoted:
+            p["login"] = quoted.group(2).strip()
+            p["password"] = (quoted.group(3) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            p["login"] = mm.group(1) if mm else ""
+            p["password"] = (mm.group(2) or "").strip() if mm else ""
+        return {"intent": "docsweb", "params": p}
+
+    # --- сохранённые команды: `док команда создать|удалить|показать|<имя>`
+    if cmd in ("command", "command_list"):
+        return _parse_docsweb_command(body)
+
+    if cmd == "programs":
+        # `док программы [ID|часть имени]`
+        p["search"] = body.strip()
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "docs":
+        # `док статьи [ID|имя программы] [вид]`
+        kind = _docsweb_norm_kind(body)
+        ref = body
+        if kind:
+            ref = (_DOCS_KIND_TECH_RE.sub(" ",
+                    _DOCS_KIND_USER_RE.sub(" ", ref))).strip()
+        p["program_ref"] = ref.strip()
+        p["kind"] = kind
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "doc":
+        # `док статья <ID>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "search":
+        # `док поиск <текст> [программа <ID|имя>] [вид]`
+        kind = _docsweb_norm_kind(body)
+        if kind:
+            body = (_DOCS_KIND_TECH_RE.sub(" ",
+                    _DOCS_KIND_USER_RE.sub(" ", body))).strip()
+        program_ref = ""
+        pm = re.search(r"\b(?:программ\w*|program)\s*[=:]?\s*(\S+)", body,
+                       re.I)
+        if pm:
+            program_ref = pm.group(1)
+            body = (body[:pm.start()] + " " + body[pm.end():]).strip()
+        p.update({"q": body.strip(), "program_ref": program_ref,
+                  "kind": kind})
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "revisions":
+        # `док ревизии <ID статьи>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "revision":
+        # `док ревизия <ID>`
+        p["rev_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "history":
+        # `док история <ID|имя>` / `док история добавить <ID> <текст>`
+        first = body.split(None, 1)
+        if first and first[0].lower() in ("добавить", "добавь", "add"):
+            rest = first[1] if len(first) > 1 else ""
+            ref, text_val = _sqlweb_table_token(rest)
+            p["cmd"] = "history_add"
+            p["program_ref"] = ref
+            p["text"] = text_val.strip()
+            return {"intent": "docsweb", "params": p}
+        p["program_ref"] = body.strip()
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "export":
+        # `док экспорт статья <ID> <fmt>` /
+        # `док экспорт программа <ID|имя> <fmt> [вид]`
+        m2 = re.match(r"^(?:стать[юяи]|doc)\s+(\d+)\s+([A-Za-z]+)\s*(.*)$",
+                      body, re.I | re.S)
+        m3 = re.match(r"^(?:программ\w*|program)\s+(.+?)\s+([A-Za-z]+)\s*(.*)$",
+                      body, re.I | re.S)
+        if m2:
+            p["cmd"] = "export_doc"
+            p["doc_id"] = int(m2.group(1))
+            p["fmt"] = m2.group(2).lower()
+            kind = _docsweb_norm_kind(m2.group(3) or "")
+            if kind:
+                p["kind"] = kind
+        elif m3:
+            p["cmd"] = "export_program"
+            p["program_ref"] = m3.group(1).strip()
+            p["fmt"] = m3.group(2).lower()
+            kind = _docsweb_norm_kind(m3.group(3) or "")
+            if kind:
+                p["kind"] = kind
+        else:
+            return {"intent": "docsweb", "params": {
+                "cmd": "help",
+                "_hint": ("Формат: `док экспорт статья <ID> "
+                          "<docx|pdf|html>` или `док экспорт программа "
+                          "<ID|имя> <docx|pdf|html> [вид]`.")}}
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "create":
+        # `док создать <заголовок> [slug=…] [программа=ID] [вид=…]
+        #  [раздел=…] [порядок=n] [текст=…]`
+        title, pairs_body = _sqlweb_table_token(body)
+        args, _head = _docsweb_pairs(pairs_body)
+        p["title"] = title
+        p["args"] = args
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "update":
+        # `док изменить <ID> [текст=…] [заголовок=…] [раздел=…] [программа=ID]`
+        doc_id_tok, pairs_body = _sqlweb_table_token(body)
+        p["doc_id"] = int(doc_id_tok) if doc_id_tok.isdigit() else 0
+        args, _head = _docsweb_pairs(pairs_body)
+        p["args"] = args
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "delete":
+        # `док удалить <ID статьи>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "restore":
+        # `док вернуть <ID ревизии>`
+        p["rev_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    return {"intent": "docsweb", "params": {"cmd": "help"}}
+

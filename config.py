@@ -214,6 +214,44 @@ class Settings:
     # data/sqlweb_scenarios.json рядом с main.py / .exe)
     sqlweb_scenarios_file: str = _get("SQLWEB_SCENARIOS_FILE")
 
+    # --- Documentation_Editor: сервер документации из чата --------------------
+    # REST API сервера https://github.com/ShadoVolf/Documentation_Editor.
+    # Вход сервисной учёткой (DOCSWEB_LOGIN/DOCSWEB_PASSWORD) — cookie-сеанс
+    # de_session; все команды бота идут от её имени.
+    # Дефолт ВЫключен: адрес сервера Documentation_Editor зависит от деплоя
+    # (сервер слушает 127.0.0.1 на свободном порте, по умолчанию 8097).
+    # Включить: DOCSWEB_ENABLED=true + DOCSWEB_BASE_URL=http://<хост>:<порт>.
+    docsweb_enabled: bool = _get("DOCSWEB_ENABLED", "false").lower() in (
+        "1", "true", "yes", "on")
+    docsweb_base_url: str = _get("DOCSWEB_BASE_URL") or "http://127.0.0.1:8097"
+    docsweb_login: str = _get("DOCSWEB_LOGIN") or "admin"
+    docsweb_password: str = _get("DOCSWEB_PASSWORD") or "admin"
+    # Запасной пароль входа в режим документации в чате, когда таблица
+    # пользователей MySQL недоступна (аналог SQLWEB_ADMIN_PASSWORD).
+    # Логин при этом не проверяется, роль считается локальным администратором.
+    docsweb_admin_password: str = _get("DOCSWEB_ADMIN_PASSWORD")
+    # Сколько часов живёт сессия входа в режим документации в чате
+    docsweb_session_hours: float = _get_float("DOCSWEB_SESSION_HOURS", 4.0)
+    # Таймауты и SSL (HTTP-запросы к Documentation_Editor)
+    docsweb_timeout: float = _get_float("DOCSWEB_TIMEOUT", 30.0)
+    docsweb_verify_ssl: bool = _get("DOCSWEB_VERIFY_SSL", "true").lower() not in (
+        "0", "false", "no", "off")
+    docsweb_ca_bundle: str = _get("DOCSWEB_CA_BUNDLE")
+    # Сохранение команд режима (docsweb_commands.py, JSON-файл):
+    # именованные команды с параметрами $1..$N / $имя
+    docsweb_commands_enabled: bool = _get(
+        "DOCSWEB_COMMANDS_ENABLED", "true").lower() not in (
+        "0", "false", "no", "off")
+    # Файл хранилища команд (JSON; по умолчанию data/docsweb_commands.json
+    # рядом с main.py / .exe)
+    docsweb_commands_file: str = _get("DOCSWEB_COMMANDS_FILE")
+    # Статей в списке / ревизий на страницу, выводимых прямо в чат
+    docsweb_list_limit: int = _get_int("DOCSWEB_LIST_LIMIT", 30)
+    docsweb_rev_limit: int = _get_int("DOCSWEB_REV_LIMIT", 20)
+    # Порог символов текста статьи, начиная с которого полный текст уходит
+    # PDF-файлом (в чате — превью)
+    docsweb_pdf_chars_min: int = _get_int("DOCSWEB_PDF_CHARS_MIN", 1200)
+
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат
     # к папке reports рядом с main.py / .exe, а не к cwd процесса.

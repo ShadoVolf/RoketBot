@@ -19,9 +19,12 @@ import spec_service
 import stats_service
 import sqlweb_llm
 import sqlweb_service
+import docsweb_service
 from sqlweb_client import SqlWebError
+from docsweb_client import DocsWebError
 from chat_parser import parse as _parse_commands
 from chat_parser import mask_password
+from chat_parser import mask_docsweb_password
 from config import SETTINGS
 from rc_client import Incoming, RocketChatClient, RocketChatError
 from spec_resolver import SPEC_MODEL_RE
@@ -60,6 +63,11 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
     создать/запустить/удалить, например `sql сценарий psidata_msk 26-6537`
   • `sql график|гистограмма|плотность|статистика <SELECT или сценарий>` —
     визуализация и расчёты по данным запроса (PNG в чат)
+  • `док help` — режим документации (сервер Documentation_Editor): программы,
+    статьи, ревизии, история, поиск, экспорт docx/pdf/html. Вход
+    `док вход <логин> <пароль>` — только роль «Администратор»
+  • `док команды` — сохранённые команды режима с параметрами (`$1`, `$имя`):
+    создать/запустить/удалить, например `док команда журнал 5`
   • `help` — эта справка
 
 Источник данных — производственная БД (DashBoard_New). Бот только читает данные.
@@ -105,10 +113,11 @@ class CommandHandler:
             log.debug("Дубликат сообщения %s пропущен", inc.msg_id)
             return
         text = self._strip_mention(inc.text)
-        # пароль из «sql вход …» не попадает в логи (и телеметрию ниже)
+        # пароль из «sql вход …»/«док вход …» не попадает в логи
+        # (и телеметрию ниже)
         log.info("Разбор запроса от @%s в %s: %r",
                  inc.username, inc.room_name or inc.room_type,
-                 mask_password(text))
+                 mask_docsweb_password(mask_password(text)))
         started = time.monotonic()
         try:
             self._handle_inner(inc, text)
@@ -117,9 +126,10 @@ class CommandHandler:
             # bot_engagement_events (intent, отклик, LLM-доля) — раньше
             # писались только тесты парсера из веб-консоли, поэтому реальные
             # пользователи и активность в разделе всегда были нулевые.
-            # Пароль «sql вход …» маскируется до телеметрии (и в логе выше).
+            # Пароль «sql вход …»/«док вход …» маскируется до телеметрии
+            # (и в логе выше).
             self._log_engagement_safely(
-                inc, mask_password(text), started)
+                inc, mask_docsweb_password(mask_password(text)), started)
 
     def _handle_inner(self, inc: Incoming, text: str) -> None:
         try:
@@ -157,6 +167,13 @@ class CommandHandler:
                 self._do_sqlweb(inc, params)
                 self._last_engagement = {
                     "intent": f"sqlweb.{(params or {}).get('cmd') or 'help'}",
+                    "success": True}
+            elif intent == "docsweb":
+                # режим документации: тот же принцип — сессии по user_id
+                # и подтверждения опасных операций
+                self._do_docsweb(inc, params)
+                self._last_engagement = {
+                    "intent": f"docsweb.{(params or {}).get('cmd') or 'help'}",
                     "success": True}
             else:
                 getattr(self, f"_do_{intent}")(inc.room_id, params)
@@ -244,6 +261,10 @@ class CommandHandler:
         if pend.get("kind") == "sql_confirm":
             # подтверждение операции SQL-режима: «да» / «нет» / «отмена»
             return self._consume_sql_confirm(room_id, pend, low)
+        if pend.get("kind") == "docsweb_confirm":
+            # подтверждение операции режима документации: «да» / «нет» /
+            # «отмена»
+            return self._consume_docsweb_confirm(room_id, pend, low)
         if pend.get("kind") == "sql_save_scenario":
             # новая команда `sql …` отменяет диалог сохранения и выполняется
             # как обычно; всё остальное трактуется как имя сценария
@@ -1070,6 +1091,183 @@ class CommandHandler:
                                fmt=str(params.get("fmt") or "xlsx"),
                                search=str(params.get("search") or ""))
         return S.op_help(user_id)
+
+    # ------------------------------------- режим документации (Documentation_Editor)
+    def _consume_docsweb_confirm(self, room_id: str, pend: dict,
+                                 low: str) -> bool:
+        """Ответ на подтверждение операции режима документации («да»/«нет»)."""
+        p = pend.get("params") or {}
+        if low in ("да", "yes", "y", "ок", "ok", "подтверждаю", "1"):
+            del self._pending[room_id]
+            log.info("Режим документации: операция %s подтверждена (комната %s)",
+                     (p.get("payload") or {}).get("kind"), room_id)
+            try:
+                res = docsweb_service.op_apply_confirm(
+                    p.get("user_id"), p.get("payload") or {})
+            except DocsWebError as e:
+                res = {"ok": False, "msg": f"[ERR] {e}"}
+            except Exception as e:                   # noqa: BLE001
+                log.exception("Режим документации: подтверждённая операция")
+                res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+            self.client.send_long(room_id, res.get("msg") or "")
+            self._last_engagement = {"intent": "docsweb.confirm",
+                                      "success": bool(res.get("ok"))}
+            return True
+        if low in ("нет", "no", "n", "не", "0"):
+            del self._pending[room_id]
+            self.client.send_message(room_id, "Отменено — ничего не изменено.")
+            self._last_engagement = {"intent": "docsweb.confirm",
+                                      "success": True}
+            return True
+        # любой другой текст — не ответ: напоминаем, подтверждение ждёт
+        self.client.send_message(
+            room_id, "Ожидаю подтверждение: `да` — выполнить, "
+            "`нет` / `отмена` — отменить.")
+        self._last_engagement = {"intent": "docsweb.confirm", "success": False}
+        return True
+
+    def _do_docsweb(self, inc: Incoming, params: dict) -> None:
+        """Режим документации: команды с префиксом `док …`.
+
+        Доступ — только после `док вход <логин> <пароль>` (роль
+        «Администратор», см. docsweb_service.op_login). Справка (`док help`)
+        и вход доступны без сессии; пароль нигде не логируется.
+        """
+        room_id = inc.room_id
+        cmd = str((params or {}).get("cmd") or "help")
+        user_id = inc.user_id or f"room:{room_id}"
+        try:
+            if cmd == "help":
+                res = docsweb_service.op_help(user_id)
+                hint = str((params or {}).get("_hint") or "")
+                if hint:
+                    res["msg"] = hint + "\n\n" + res["msg"]
+            elif cmd == "login":
+                res = docsweb_service.op_login(
+                    user_id, inc.username,
+                    str(params.get("login") or ""),
+                    str(params.get("password") or ""))
+            else:
+                if docsweb_service.session_info(user_id) is None:
+                    self.client.send_message(
+                        room_id,
+                        "Режим документации закрыт. Вход: "
+                        "`док вход <логин> <пароль>` (только роль "
+                        "«Администратор»). Справка: `док help`.")
+                    self._last_engagement = {
+                        "intent": f"docsweb.{cmd}", "success": False}
+                    return
+                # запуск сохранённой команды: разворачиваем тело и выполняем
+                # его как обычную команду режима (рекурсивно, один уровень)
+                if cmd == "command_run":
+                    res = docsweb_service.op_command_run(
+                        user_id, str(params.get("name") or ""),
+                        str(params.get("args") or ""))
+                    if res.get("ok") and res.get("run"):
+                        log.info("Режим документации: запуск команды «%s»",
+                                 res["command"])
+                        inner = _parse_commands("док " + str(res["run"]))
+                        if inner and inner.get("intent") == "docsweb":
+                            self._do_docsweb(inc, inner["params"])
+                            return
+                    # ошибка/запуск не удался — res уже содержит сообщение
+                else:
+                    res = self._docsweb_dispatch(user_id, cmd, params)
+        except DocsWebError as e:
+            res = {"ok": False, "msg": f"[ERR] {e}"}
+        except Exception as e:                       # noqa: BLE001
+            log.exception("Режим документации: ошибка команды %s", cmd)
+            res = {"ok": False, "msg": f"[ERR] {type(e).__name__}: {e}"}
+
+        if res.get("confirm"):
+            # опасная операция — ждём подтверждения («да» / «отмена»)
+            self._pending[room_id] = {
+                "kind": "docsweb_confirm",
+                "options": [],
+                "params": {"user_id": user_id, "payload": res["confirm"]},
+            }
+            self.client.send_long(
+                room_id,
+                str(res["confirm"].get("preview") or "")
+                + "\n\nПодтвердите: `да` — выполнить, `отмена` — отменить.")
+            return
+        file_path = res.get("file")
+        if file_path:
+            self._send_file(room_id, file_path, message=res.get("msg") or "")
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        else:
+            msg = res.get("msg") or ""
+            if msg:
+                self.client.send_long(room_id, msg)
+
+    @staticmethod
+    def _docsweb_dispatch(user_id, cmd: str, params: dict) -> dict:
+        """Команда режима документации -> операция docsweb_service."""
+        D = docsweb_service
+        if cmd == "logout":
+            return D.op_logout(user_id)
+        if cmd == "who":
+            return D.op_whoami(user_id)
+        if cmd == "server":
+            return D.op_server(user_id)
+        if cmd == "programs":
+            return D.op_programs(user_id, str(params.get("search") or ""))
+        if cmd == "docs":
+            return D.op_docs(user_id, str(params.get("program_ref") or ""),
+                             params.get("kind"))
+        if cmd == "doc":
+            return D.op_doc_show(user_id, int(params.get("doc_id") or 0))
+        if cmd == "search":
+            return D.op_search(user_id, str(params.get("q") or ""),
+                               str(params.get("program_ref") or ""),
+                               params.get("kind"))
+        if cmd == "revisions":
+            return D.op_revisions(user_id, int(params.get("doc_id") or 0))
+        if cmd == "revision":
+            return D.op_revision_show(user_id,
+                                       int(params.get("rev_id") or 0))
+        if cmd == "history":
+            return D.op_history(user_id, str(params.get("program_ref") or ""))
+        if cmd == "history_add":
+            return D.op_history_add(user_id,
+                                    str(params.get("program_ref") or ""),
+                                    str(params.get("text") or ""))
+        if cmd == "export_doc":
+            return D.op_export_doc(user_id,
+                                   int(params.get("doc_id") or 0),
+                                   str(params.get("fmt") or "docx"))
+        if cmd == "export_program":
+            return D.op_export_program(user_id,
+                                       str(params.get("program_ref") or ""),
+                                       str(params.get("fmt") or "docx"),
+                                       params.get("kind"))
+        if cmd == "create":
+            return D.op_doc_create(user_id, params.get("args") or {})
+        if cmd == "update":
+            return D.op_doc_update(user_id, int(params.get("doc_id") or 0),
+                                   params.get("args") or {})
+        if cmd == "delete":
+            return D.op_doc_delete(user_id, int(params.get("doc_id") or 0))
+        if cmd == "restore":
+            return D.op_revision_restore(user_id,
+                                          int(params.get("rev_id") or 0))
+        # --- сохранённые команды
+        if cmd == "command_list":
+            return D.op_command_list(user_id)
+        if cmd == "command_create":
+            return D.op_command_create(user_id,
+                                       str(params.get("name") or ""),
+                                       str(params.get("command") or ""))
+        if cmd == "command_show":
+            return D.op_command_show(user_id,
+                                     str(params.get("name") or ""))
+        if cmd == "command_delete":
+            return D.op_command_delete(user_id,
+                                        str(params.get("name") or ""))
+        return D.op_help(user_id)
 
     @staticmethod
     def _tchx_spec_text(spc, measured=None) -> Optional[str]:

@@ -682,6 +682,22 @@ const SETTINGS_SCHEMA = [
     ["SQLWEB_SCENARIOS_ENABLED", "Сценарии/графики/статистика включены (SQLWEB_SCENARIOS_ENABLED)"],
     ["SQLWEB_SCENARIOS_FILE", "Файл хранилища сценариев, пусто = data/sqlweb_scenarios.json (SQLWEB_SCENARIOS_FILE)"],
   ]},
+  { legend: "Режим документации: сервер Documentation_Editor", fields: [
+    ["DOCSWEB_ENABLED", "Режим включён true/false (DOCSWEB_ENABLED)"],
+    ["DOCSWEB_BASE_URL", "Адрес сервера, по умолчанию http://127.0.0.1:8097 (DOCSWEB_BASE_URL)"],
+    ["DOCSWEB_LOGIN", "Сервисный логин, по умолчанию admin (DOCSWEB_LOGIN)"],
+    ["DOCSWEB_PASSWORD", "Сервисный пароль, по умолчанию admin (DOCSWEB_PASSWORD)", "secret"],
+    ["DOCSWEB_ADMIN_PASSWORD", "Запасной пароль входа в режим без БД (DOCSWEB_ADMIN_PASSWORD)", "secret"],
+    ["DOCSWEB_SESSION_HOURS", "Жизнь сессии режима документации, ч (DOCSWEB_SESSION_HOURS)"],
+    ["DOCSWEB_TIMEOUT", "Таймаут HTTP-запросов, сек (DOCSWEB_TIMEOUT)"],
+    ["DOCSWEB_VERIFY_SSL", "Проверка SSL true/false (DOCSWEB_VERIFY_SSL)"],
+    ["DOCSWEB_CA_BUNDLE", "CA-бандл (DOCSWEB_CA_BUNDLE)"],
+    ["DOCSWEB_LIST_LIMIT", "Статей/записей в списках в чате (DOCSWEB_LIST_LIMIT)"],
+    ["DOCSWEB_REV_LIMIT", "Ревизий в списке в чате (DOCSWEB_REV_LIMIT)"],
+    ["DOCSWEB_PDF_CHARS_MIN", "Порог символов текста для PDF (DOCSWEB_PDF_CHARS_MIN)"],
+    ["DOCSWEB_COMMANDS_ENABLED", "Сохранённые команды включены (DOCSWEB_COMMANDS_ENABLED)"],
+    ["DOCSWEB_COMMANDS_FILE", "Файл хранилища команд, пусто = data/docsweb_commands.json (DOCSWEB_COMMANDS_FILE)"],
+  ]},
   { legend: "Прочее", fields: [
     ["BOT_REPORTS_DIR", "Папка PDF-отчётов (BOT_REPORTS_DIR)"],
     ["BOT_LOG_LEVEL", "Уровень логов (BOT_LOG_LEVEL)"],
@@ -778,6 +794,7 @@ $("#btn-test-db").onclick = () => showSettingsResult(() => post("/api/settings/t
 $("#btn-test-rc").onclick = () => showSettingsResult(() => post("/api/settings/test-rc", { values: collectSettings().values }));
 $("#btn-test-llm").onclick = () => showSettingsResult(() => post("/api/settings/test-llm", { values: collectSettings().values }));
 $("#btn-test-sqlweb").onclick = () => showSettingsResult(() => post("/api/settings/test-sqlweb", { values: collectSettings().values }));
+$("#btn-test-docsweb").onclick = () => showSettingsResult(() => post("/api/settings/test-docsweb", { values: collectSettings().values }));
 
 /* ------------------------------------------------------------- statusbar */
 function renderStatusbar(h) {

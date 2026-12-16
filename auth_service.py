@@ -385,51 +385,59 @@ def _authenticate_admin_db(engine, username: str, password: str) -> dict:
 
 
 def _authenticate_admin_env(username: str, password: str,
-                            notice: Optional[str] = None) -> dict:
-    """Фолбэк без БД: общий пароль SQLWEB_ADMIN_PASSWORD из .env."""
-    expected = _get_env_value("SQLWEB_ADMIN_PASSWORD")
+                            notice: Optional[str] = None,
+                            env_key: str = "SQLWEB_ADMIN_PASSWORD") -> dict:
+    """Фолбэк без БД: общий пароль из .env (SQLWEB_ADMIN_PASSWORD для
+    SQL-режима, DOCSWEB_ADMIN_PASSWORD для режима документации)."""
+    expected = _get_env_value(env_key)
     if not expected:
         return {"ok": False,
-                "error": "БД недоступна, а SQLWEB_ADMIN_PASSWORD в .env не "
-                         "задан — вход в режим SQL невозможен"}
+                "error": f"БД недоступна, а {env_key} в .env не задан — "
+                         "вход в режим невозможен"}
     if notice:
-        log.info("Вход в SQL-режим по .env (%s)", notice)
+        log.info("Вход в закрытый режим по .env (%s)", notice)
     if secrets.compare_digest(password.encode("utf-8"),
                               expected.encode("utf-8")):
         return {"ok": True, "mode": "env", "username": username or "admin",
                 "role": "Администратор (локальный доступ)"}
     return {"ok": False,
-            "error": "Неверный пароль (режим без БД: сравнение с "
-                     "SQLWEB_ADMIN_PASSWORD из .env)"}
+            "error": f"Неверный пароль (режим без БД: сравнение с "
+                     f"{env_key} из .env)"}
 
 
-def authenticate_admin(username: str, password: str) -> dict:
-    """Вход в закрытый режим SQL (Sql-web-client) в чате.
+def authenticate_admin(username: str, password: str,
+                         env_key: str = "SQLWEB_ADMIN_PASSWORD") -> dict:
+    """Вход в закрытый режим (SQL или документация) в чате.
 
     Требования: пароль из таблицы пользователей MySQL (как у веб-консоли),
     роль — только «Администратор» (users_roles_id.name). Право
     Rocket_Chat_Bot НЕ принимается. Когда БД недоступна — общий пароль
-    SQLWEB_ADMIN_PASSWORD из .env (без проверки логина).
+    из .env (env_key; без проверки логина).
 
-    Возвращает {'ok': True, 'mode': 'db'|'env', 'username', 'role'} или
-    {'ok': False, 'error': ...}. Пароль никуда не пишется.
+    env_key: SQLWEB_ADMIN_PASSWORD (режим SQL) или DOCSWEB_ADMIN_PASSWORD
+    (режим документации). Возвращает {'ok': True, 'mode': 'db'|'env',
+    'username', 'role'} или {'ok': False, 'error': ...}. Пароль
+    никуда не пишется.
     """
     username = (username or "").strip()[:128]
     password = password or ""
     if not username or not password:
         return {"ok": False,
-                "error": "Укажите логин и пароль: sql вход <логин> <пароль>"}
+                "error": "Укажите логин и пароль: "
+                         "вход <логин> <пароль>"}
     if SETTINGS.db_url.startswith("mysql"):
         engine = db.get_engine()
         if engine is not None:
             try:
                 return _authenticate_admin_db(engine, username, password)
             except AuthUnavailable as e:
-                log.warning("SQL-режим: авторизация через БД недоступна (%s) "
-                            "— фолбэк на SQLWEB_ADMIN_PASSWORD", e)
-                return _authenticate_admin_env(username, password, notice=str(e))
+                log.warning("Закрытый режим: авторизация через БД недоступна "
+                            "(%s) — фолбэк на %s", e, env_key)
+                return _authenticate_admin_env(username, password,
+                                                notice=str(e), env_key=env_key)
             except Exception as e:  # noqa: BLE001
-                log.warning("SQL-режим: ошибка авторизации через БД: %s — "
-                            "фолбэк на SQLWEB_ADMIN_PASSWORD", e)
-                return _authenticate_admin_env(username, password, notice=str(e))
-    return _authenticate_admin_env(username, password)
+                log.warning("Закрытый режим: ошибка авторизации через БД: %s — "
+                            "фолбэк на %s", e, env_key)
+                return _authenticate_admin_env(username, password,
+                                                notice=str(e), env_key=env_key)
+    return _authenticate_admin_env(username, password, env_key=env_key)

@@ -13,14 +13,15 @@
 5. [Работа с данными](#5-работа-с-данными)
 6. [LLM-интеграция](#6-llm-интеграция)
 7. [Режим SQL (Sql-web-client)](#7-режим-sql-sql-web-client)
-8. [Веб-консоль](#8-веб-консоль)
-9. [HTTP-сервер оповещений (alert_server)](#9-http-сервер-оповещений-alert_server)
-10. [Конфигурация (.env)](#10-конфигурация-env)
-11. [Модель безопасности](#11-модель-безопасности)
-12. [Развёртывание](#12-развёртывание)
-13. [Тестирование](#13-тестирование)
-14. [Логирование и диагностика](#14-логирование-и-диагностика)
-15. [Типовые сценарии сопровождения](#15-типовые-сценарии-сопровождения)
+8. [Режим документации (Documentation_Editor)](#8-режим-документации-documentation_editor)
+9. [Веб-консоль](#9-веб-консоль)
+10. [HTTP-сервер оповещений (alert_server)](#10-http-сервер-оповещений-alert_server)
+11. [Конфигурация (.env)](#11-конфигурация-env)
+12. [Модель безопасности](#12-модель-безопасности)
+13. [Развёртывание](#13-развёртывание)
+14. [Тестирование](#14-тестирование)
+15. [Логирование и диагностика](#15-логирование-и-диагностика)
+16. [Типовые сценарии сопровождения](#16-типовые-сценарии-сопровождения)
 
 ---
 
@@ -211,6 +212,8 @@ HTTP-сервер оповещений от оборудования.
 
 1. `parse_sqlweb(text)` — префикс `sql`/`скл`; проверяется первым,
    чтобы SQL-команды не попали в LLM-фолбэк;
+1a. `parse_docsweb(text)` — префикс `док`/`docs`/`документация`; тот же
+   принцип — сразу за SQL-режимом, в LLM-фолбэк не попадает;
 2. `help`;
 3. статистика (`stat`), интервалы (`intervals`, `interval_list`),
    спецификации (`spec_show`, `spec_list`), протоколы (`protocol_pdf`,
@@ -219,8 +222,8 @@ HTTP-сервер оповещений от оборудования.
 Ключевые функции: `extract_msk_list` (несколько МСК, до 10), `parse_numbers_input`
 (номера резонаторов, диапазоны `JN4450-JN4455`), `_extract_period` (периоды:
 `за 2024`, `за 01.2024-06.2024`, `за январь 2025`, `за последние 30 дней`),
-`mask_password` (`sql вход admin ***` — единый источник маскирования для
-логов и телеметрии). Неопознанная команда SQL-режима (`sql <мусор>`)
+`mask_password` (`sql вход admin ***`) и `mask_docsweb_password`
+(`док вход admin ***`) — маскирование паролей для логов и телеметрии. Неопознанная команда SQL-режима (`sql <мусор>`)
 возвращает справку, а не ошибку.
 
 ### 3.5. `ai_parser.py` и `llm_client.py`
@@ -247,6 +250,9 @@ HTTP-сервер оповещений от оборудования.
 | `protocol_service.py` | Поиск протоколов (`psi_measure_protokol_id`, `psi_protokol_archive`), сбор измерений из `psidata` (Parameter → Field через `psidata_map_table`), `search_msk_fuzzy` — устойчивый к написанию поиск МСК (тире/пробелы/точки, хвостовые `*`) |
 | `stats_service.py` | Статистика измерений: N, годные/брак по Min/Max, мин/макс, среднее, медиана, СтОткл, выбросы IQR (1.5×); несколько МСК (общая/раздельная сводка), по номерам, по типу за период; `compute_stats` + `format_stats_message` |
 | `graph_service.py` | Графики ТЧХ (F со сдвигом к T_ref=Tnastr) и R по `psidatatemp`; аппроксимация — полином степени `polinom` из спецификации; аналог ResonatorGraph |
+| `docsweb_client.py` | HTTP-клиент REST API сервера документации Documentation_Editor: cookie-сеансы `de_session`, повторный вход после 401, программы/статьи/ревизии/история/экспорт |
+| `docsweb_service.py` | Режим документации в чате: права (роль «Администратор»), сессии, форматирование, confirm-поток опасных операций (аналог `sqlweb_service`) |
+| `docsweb_commands.py` | Сохранённые команды режима документации: именованные шаблоны команд с параметрами `$1`/`$имя`, JSON-хранилище |
 
 ### 3.7. `pdf_render.py`
 
@@ -646,9 +652,73 @@ engagement, лог-буфер веб-консоли.
 
 ---
 
-## 8. Веб-консоль
+## 8. Режим документации (Documentation_Editor)
 
-### 8.1. Компоненты
+Работа с сервером документации [Documentation_Editor](https://github.com/ShadoVolf/Documentation_Editor) из чата — по образцу
+SQL-режима (`sqlweb_*`): те же сессии/права/подтверждения, но вместо
+Sql-web-client — REST API сервера документации (FastAPI + MySQL +
+cookie-сеансы `de_session`). Команды — префикс `док …`
+(грамматика в `chat_parser.parse_docsweb`, проверяется сразу после
+`parse_sqlweb`).
+
+### 8.1. Клиент (`docsweb_client.py`)
+
+`requests.Session` + cookie `de_session`; вход сервисной учёткой
+`DOCSWEB_LOGIN/DOCSWEB_PASSWORD` (POST `/api/auth/login`), при 401 —
+тихий повторный вход и повтор запроса. Все запросы идут с заголовком
+`X-Requested-With: XMLHttpRequest` (middleware сервера требует его для
+POST/PUT/DELETE). Ошибки FastAPI (`{"detail": ...}`) переводятся в
+`DocsWebError` с текстом для чата. Методы: `health`, `me`, `programs`,
+`program`, `docs`, `doc`, `search`, `create_doc`, `update_doc`
+(BaseRevID — защита от перезаписи чужих правок), `delete_doc`,
+`revisions`, `revision`, `restore_revision`, `history`, `add_history`,
+`export_doc`, `export_program` (docx/pdf/html; html — ZIP статического
+сайта; таймаут экспорта — минимум 120 с).
+
+### 8.2. Сервис (`docsweb_service.py`)
+
+* **Права и сессии** — как у SQL-режима: вход `док вход <логин> <пароль>`
+  только для роли «Администратор» (`auth_service.authenticate_admin` с
+  `env_key=DOCSWEB_ADMIN_PASSWORD` для фолбэка без БД), троттлинг
+  неудачных попыток (5/мин на логин), TTL `DOCSWEB_SESSION_HOURS`;
+  один общий клиент (`get_client`, ленивый; `drop_client` при смене
+  настроек в веб-консоли).
+* **Операции** — `op_*`: сервер, программы (поиск по ID/имени), статьи,
+  карточка статьи (текст ≥ `DOCSWEB_PDF_CHARS_MIN` символов — PDF-файлом,
+  превью в чате), полнотекстовый поиск, ревизии, история программы,
+  экспорт статьи/программы (файл в `reports/`, расширение по формату:
+  docx/pdf/zip).
+* **Подтверждения** — создание/изменение/удаление статьи, восстановление
+  ревизии, запись в историю возвращают `{'ok': False, 'confirm': {...}}`;
+  handlers показывает превью и ждёт «да»/«отмена» (`docsweb_confirm`);
+  `op_apply_confirm` выполняет операцию (kind в payload: `doc_create`,
+  `doc_update`, `doc_delete`, `rev_restore`, `history_add`; вид статьи
+  передаётся отдельно — `doc_kind`).
+* **Форматирование** — списки программ/статей моноширинными блоками,
+  обрезка ячеек, лимиты `DOCSWEB_LIST_LIMIT`/`DOCSWEB_REV_LIMIT`.
+
+### 8.3. Обработчик (`handlers._do_docsweb`)
+
+Диспетчер `_docsweb_dispatch` (cmd -> op_*) — как `_sqlweb_dispatch`;
+подтверждение — `docsweb_confirm` в `_consume_pending`. Запуск
+сохранённой команды (`док команда <имя> [значения]`) разворачивает тело
+(`docsweb_commands.parse_args`/`render_command`, параметры `$1`/`$имя`)
+и рекурсивно выполняет его как обычную команду режима (один уровень).
+
+### 8.4. Сохранённые команды (`docsweb_commands.py`)
+
+Анаалог `sqlweb_scenarios`, но хранится команда, а не SQL: именованные
+шаблоны команд режима с параметрами `$1`, `$2`… (позиционные) и `$имя`
+(именованные). Хранение — JSON `data/docsweb_commands.json`
+(`DOCSWEB_COMMANDS_FILE`), атомарная запись (tmp + os.replace),
+выключатель `DOCSWEB_COMMANDS_ENABLED`. Пароль входа маскируется в
+логах/телеметрии (`chat_parser.mask_docsweb_password`).
+
+---
+
+## 9. Веб-консоль
+
+### 9.1. Компоненты
 
 * `webapp.py` — FastAPI-приложение (`create_app(manager)`), uvicorn в
   главном потоке, статика `static/` (plain HTML/CSS/JS, без Node-сборки),
@@ -656,7 +726,7 @@ engagement, лог-буфер веб-консоли.
 * `auth_service.py` — сессии, проверка паролей, throttling входа;
 * `static/` — интерфейс: Обзор, Логи, Метрики, Ошибки, Настройки.
 
-### 8.2. Авторизация
+### 9.2. Авторизация
 
 Режим выбирается автоматически (`auth_service.preferred_mode`):
 
@@ -671,7 +741,7 @@ engagement, лог-буфер веб-консоли.
 Все события входа пишутся в журнал консоли (source `web.auth`).
 Пароли в БД: открытый текст или hex-хеш MD5/SHA-1/SHA-256 (`_verify_password`).
 
-### 8.3. REST API
+### 9.3. REST API
 
 | Метод и путь | Доступ | Назначение |
 | --- | --- | --- |
@@ -704,7 +774,7 @@ engagement, лог-буфер веб-консоли.
 сбрасывается (`sqlweb_service.drop_client`) — новая учётка подхватывается
 без перезапуска.
 
-### 8.4. Настройки через консоль
+### 9.4. Настройки через консоль
 
 * веб-консоль сохраняет **все** ключи в `.env`, включая пустые значения —
   поэтому `config.py` использует `_get_table` и особую обработку пустых
@@ -716,7 +786,7 @@ engagement, лог-буфер веб-консоли.
 
 ---
 
-## 9. HTTP-сервер оповещений (alert_server)
+## 10. HTTP-сервер оповещений (alert_server)
 
 Отдельный сервис (`python alert_server.py` или поток через веб-консоль),
 `http.server.BaseHTTPRequestHandler`:
@@ -751,12 +821,12 @@ curl -X POST http://localhost:8085/alert \
 
 ---
 
-## 10. Конфигурация (.env)
+## 11. Конфигурация (.env)
 
 Полный пример — `.env.example`. Порядок приоритетов: переменные окружения
 > `.env` > значения по умолчанию.
 
-### 10.1. Rocket.Chat
+### 11.1. Rocket.Chat
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -767,7 +837,7 @@ curl -X POST http://localhost:8085/alert \
 | `RC_VERIFY_SSL` | `true` | Проверка сертификата сервера |
 | `RC_CA_BUNDLE` | — | Путь к корпоративному корневому CA |
 
-### 10.2. БД
+### 11.2. БД
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -775,7 +845,7 @@ curl -X POST http://localhost:8085/alert \
 | `DB_HOST` / `DB_PORT` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `127.0.0.1` / `3306` / `resonator` | Параметры MySQL |
 | `DB_PSIDATA_TABLE` и др. `DB_*_TABLE` | см. 5.2 | Имена таблиц, если отличаются |
 
-### 10.3. Веб-консоль
+### 11.3. Веб-консоль
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -786,7 +856,7 @@ curl -X POST http://localhost:8085/alert \
 | `TELEMETRY_DB_PATH` | `data/rocketbot_telemetry.db` | SQLite-фолбэк телеметрии |
 | `DB_AUTH_*` | см. 5.3 | Таблицы/колонки/роли авторизации |
 
-### 10.4. LLM
+### 11.4. LLM
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -798,7 +868,7 @@ curl -X POST http://localhost:8085/alert \
 | `LLM_TEMPERATURE` | `0.2` | Температура по умолчанию (SQL-режим форсирует 0.1) |
 | `LLM_MAX_TOKENS` | `512` | Лимит токенов ответа |
 
-### 10.5. Режим SQL
+### 11.5. Режим SQL
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -814,7 +884,7 @@ curl -X POST http://localhost:8085/alert \
 | `SQLWEB_MAX_ROWS_IN_CHAT` | `25` | Максимум строк SQL-результата в чате |
 | `SQLWEB_CELL_LIMIT` | `24` | Ширина ячейки таблицы в чате |
 
-### 10.6. LLM-помощники и PDF SQL-режима (эта ветка)
+### 11.6. LLM-помощники и PDF SQL-режима (эта ветка)
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -827,7 +897,23 @@ curl -X POST http://localhost:8085/alert \
 | `SQLWEB_SCENARIOS_ENABLED` | `true` | Сценарии/графики/статистика SQL-режима |
 | `SQLWEB_SCENARIOS_FILE` | `data/sqlweb_scenarios.json` | Хранилище сценариев (JSON) |
 
-### 10.7. Прочее и alert-сервер
+### 11.7. Режим документации (эта ветка)
+
+| Ключ | По умолчанию | Описание |
+| --- | --- | --- |
+| `DOCSWEB_ENABLED` | `false` | Режим документации включён |
+| `DOCSWEB_BASE_URL` | `http://127.0.0.1:8097` | Адрес сервера Documentation_Editor |
+| `DOCSWEB_LOGIN` / `DOCSWEB_PASSWORD` | `admin` / `admin` | Сервисная учётка бота |
+| `DOCSWEB_ADMIN_PASSWORD` | — | Запасной пароль входа в режим без БД |
+| `DOCSWEB_SESSION_HOURS` | `4` | TTL сессии режима, ч |
+| `DOCSWEB_TIMEOUT` | `30` | Таймаут HTTP-запросов, сек |
+| `DOCSWEB_VERIFY_SSL` / `DOCSWEB_CA_BUNDLE` | `true` / — | SSL сервера документации |
+| `DOCSWEB_COMMANDS_ENABLED` | `true` | Сохранённые команды режима |
+| `DOCSWEB_COMMANDS_FILE` | `data/docsweb_commands.json` | Хранилище команд (JSON) |
+| `DOCSWEB_LIST_LIMIT` / `DOCSWEB_REV_LIMIT` | `30` / `20` | Лимиты списков в чате |
+| `DOCSWEB_PDF_CHARS_MIN` | `1200` | Порог символов текста для PDF |
+
+### 11.8. Прочее и alert-сервер
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
@@ -841,7 +927,7 @@ curl -X POST http://localhost:8085/alert \
 
 ---
 
-## 11. Модель безопасности
+## 12. Модель безопасности
 
 1. **Чтение производственной БД** — учётка MySQL с правами только `SELECT`
    (рекомендация по развёртыванию); бот не выполняет мутаций в этой схеме.
@@ -874,9 +960,9 @@ curl -X POST http://localhost:8085/alert \
 
 ---
 
-## 12. Развёртывание
+## 13. Развёртывание
 
-### 12.1. Из исходников
+### 13.1. Из исходников
 
 ```bash
 git clone https://github.com/ShadoVolf/RoketBot.git
@@ -888,7 +974,7 @@ python main.py --check  # проверка окружения
 python main.py          # бот + веб-консоль
 ```
 
-### 12.2. systemd
+### 13.2. systemd
 
 `/etc/systemd/system/rocketbot.service`:
 
@@ -907,7 +993,7 @@ RestartSec=10
 WantedBy=multi-user.target
 ```
 
-### 12.3. Docker
+### 13.3. Docker
 
 ```bash
 docker build -t rocketbot .
@@ -917,7 +1003,7 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 Образ `python:3.12-slim`; копируются `*.py`, `static/`, `fonts/`;
 порты 3000 (консоль) и 8085 (alert); отчёты — volume `/app/reports`.
 
-### 12.4. PyInstaller
+### 13.4. PyInstaller
 
 * `RocketBot.spec` — полная сборка: папка `static/` как data + hiddenimports
   для uvicorn/fastapi (консоль попадает в бинарник);
@@ -925,19 +1011,20 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 * `.env` и `fonts/` кладутся рядом с `.exe` (`BASE_DIR` это учитывает);
 * веб-консоль запускается как обычно: `http://localhost:3000`.
 
-### 12.5. Чек-лист после развёртывания
+### 13.5. Чек-лист после развёртывания
 
 1. `.env`: `RC_*`, `DB_*`, при необходимости `LLM_*`, `SQLWEB_*`,
-   `WEB_UI_PASSWORD`, `ALERT_*`.
+   `DOCSWEB_*` (режим документации), `WEB_UI_PASSWORD`, `ALERT_*`.
 2. В Sql-web-client создать сервисную учётку бота (рекомендуется роль
    `admin`) и указать её в `SQLWEB_LOGIN`/`SQLWEB_PASSWORD`.
 3. `python main.py --check` — код 0.
-4. В чате: `help`, `спецификация <код>`, `sql help` → `sql вход ...`.
+4. В чате: `help`, `спецификация <код>`, `sql help` → `sql вход ...`,
+   при включённом режиме документации — `док help` → `док вход ...`.
 5. Веб-консоль: проверки подключений в «Настройках» (БД / Rocket.Chat / LLM).
 
 ---
 
-## 13. Тестирование
+## 14. Тестирование
 
 Автотесты запускаются напрямую (без pytest) и не требуют реальных серверов:
 
@@ -947,23 +1034,26 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 | `tests_sqlweb_llm.py` | ~70 проверок LLM-помощников: заглушки REST API + OpenAI-совместимого LLM-сервера; парсер `sql ai`, выключатели, белые списки, сортировка; генерация SQL (markdown/второй оператор/голый SQL/пустой с notes); `op_ai_sql` (SELECT / UPDATE-подтверждение / ошибки); PDF (порог, превью, выключатель); NL-фолбэк handlers; ключи веб-консоли |
 | `tests_sqlweb_scenarios.py` | ~90 проверок сценариев/графиков/статистики: заглушки REST API + LLM; парсер `sql сценарий …` и `sql график/гистограмма/плотность/статистика …`; параметры `:имя`/`?`, экранирование (SQL-инъекция), числа/NULL/кавычки, пропуски значений, префиксный поиск; op_scenario_* (создание/запуск/удаление/выключатель), op_chart (line/hist/density, PNG не пуст), op_stats (сводка/по колонке), SELECT-ограничение; handlers (диспетчер, диалог сохранения после `sql ai`: имя/нет/новая команда); ключи SQLWEB_SCENARIOS_* |
 | `tests_multi_msk.py` | Статистика по нескольким МСК: режимы общая/раздельная, выбор замеров, разрешение МСК |
+| `tests_docsweb.py` | ~90 проверок режима документации: заглушка REST API Documentation_Editor на localhost (http.server, cookie-сеансы de_session); клиент (вход, повторный вход после 401, программы, статьи, поиск, ревизии, история, экспорт bytes, ошибки detail), парсер (все команды `док …`, пары `текст=`, маска пароля, несовпадение со старыми командами), docsweb_commands (параметры `$1`/`$имя`, подстановка, хранение JSON, префиксный поиск), сервис (сессии, лимит попыток, форматирование, confirm-поток doc_create/doc_update/doc_delete/rev_restore/history_add, фолбэк-вход DOCSWEB_ADMIN_PASSWORD), handlers (закрытый режим, вход, диалог подтверждения, сохранённые команды), веб-консоль (дефолты DOCSWEB_*, POST /api/settings/test-docsweb) |
 | `tests_spec_loadtype.py` | Тип измерения (LoadType), нагрузочная ёмкость, нормы резонансов/шумов в таблице спецификации |
 
 ```bash
 python tests_sqlweb.py
 python tests_sqlweb_llm.py
 python tests_sqlweb_scenarios.py
+python tests_docsweb.py
 python tests_multi_msk.py
 python tests_spec_loadtype.py
 ```
 
-При внесении изменений запускаются все пять наборов; старые наборы
+При внесении изменений запускаются все шесть наборов; старые наборы
 не должны затрагиваться новыми модулями (SQL-режим проверяется первым
-в `parse()` и не влияет на старую грамматику).
+в `parse()`, режим документации — сразу за ним; оба не влияют на
+старую грамматику).
 
 ---
 
-## 14. Логирование и диагностика
+## 15. Логирование и диагностика
 
 * уровень — `BOT_LOG_LEVEL`; формат `%(asctime)s %(levelname)s %(name)s: %(message)s`;
 * `RingBufferHandler` в `bot_manager` копирует записи в кольцевой буфер —
@@ -980,7 +1070,7 @@ python tests_spec_loadtype.py
 
 ---
 
-## 15. Типовые сценарии сопровождения
+## 16. Типовые сценарии сопровождения
 
 | Ситуация | Что делать |
 | --- | --- |
