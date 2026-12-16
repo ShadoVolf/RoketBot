@@ -473,6 +473,13 @@ def parse(text: str) -> Optional[dict]:
     t = text.strip()
     low = t.lower()
 
+    # --- режим SQL-сервера (Sql-web-client): префикс «sql …» ----------------
+    # Проверяется первым: команды режима имеют строгий синтаксис и не должны
+    # попадать в LLM-фолбэк (безопасность: SQL не гоняем через модель).
+    sqlweb = parse_sqlweb(t)
+    if sqlweb is not None:
+        return sqlweb
+
     if _HELP_RE.match(low):
         return {"intent": "help", "params": {}}
 
@@ -626,3 +633,289 @@ def parse(text: str) -> Optional[dict]:
                 "params": {"protokol_id": int(m.group(1))}}
 
     return None
+
+
+# ==========================================================================
+# Режим SQL-сервера (Sql-web-client): грамматика команд с префиксом «sql …».
+# Обработчик — handlers._do_sqlweb; права — sqlweb_service (роль
+# «Администратор» + пароль). Параметры интента sqlweb: {'cmd': str, ...}.
+# ==========================================================================
+
+_SQL_PREFIX_RE = re.compile(r"^(?:sql|скл)\s*$|^(?:sql|скл)\s+(.+)$", re.I | re.S)
+# первый токен команды (поддержка латиницы и кириллицы)
+_SQL_CMD_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]+)\s*(.*)$", re.S)
+_SQL_NUM_RE = re.compile(r"^\s*(\d{1,3})\s+(.+)$", re.S)
+# именованные сегменты в «sql строки» / «sql таблицы»
+_SQL_PAGE_RE = re.compile(r"\b(?:стр|страниц\w*|page)\s+(\d{1,4})\b", re.I)
+_SQL_SEARCH_RE = re.compile(r"\b(?:искать|поиск|search|содержит)\s+(.+)$",
+                            re.I | re.S)
+_SQL_SORT_RE = re.compile(
+    r"\b(?:сорт|сортировк\w*|sort)\s+([^\s:]+)(?::\s*(asc|desc|возр\w*|убыв\w*))?",
+    re.I)
+_SQL_DB_RE = re.compile(r"\b(?:база|баз[аыу]|бд|database|db)\s+(\S+)", re.I)
+
+_SQLWEB_DIRECTION = {"desc": "desc", "убыв": "desc", "asc": "asc", "возр": "asc"}
+
+# слово команды -> каноническое имя cmd
+_SQLWEB_CMDS = {
+    "help": "help", "справка": "help", "команды": "help", "?": "help",
+    "вход": "login", "войти": "login", "login": "login", "log": "login",
+    "выход": "logout", "выйти": "logout", "logout": "logout", "exit": "logout",
+    "кто": "who", "who": "who", "whoami": "who",
+    "сервер": "server", "статус": "server", "server": "server",
+    "health": "server", "healthcheck": "server",
+    "подключения": "connections", "подключение": "connections",
+    "connections": "connections", "коннекты": "connections",
+    "базы": "databases", "бд": "databases", "databases": "databases",
+    "таблицы": "tables", "таблиц": "tables", "tables": "tables",
+    "структура": "structure", "столбцы": "structure", "колонки": "structure",
+    "structure": "structure", "ddl": "structure",
+    "строки": "rows", "данные": "rows", "rows": "rows", "data": "rows",
+    "далее": "next", "вперёд": "next", "вперед": "next", "next": "next",
+    "назад": "prev", "back": "prev", "prev": "prev",
+    "найти": "search", "find": "search", "search": "search",
+    "запрос": "query", "query": "query", "select": "query",
+    "скрипт": "script", "script": "script",
+    "добавить": "insert", "вставить": "insert", "insert": "insert",
+    "add": "insert",
+    "изменить": "update", "обновить": "update", "update": "update",
+    "edit": "update",
+    "удалить": "delete", "delete": "delete", "del": "delete",
+    "опустошить": "truncate", "очистить": "truncate", "truncate": "truncate",
+    "экспорт": "export", "выгрузить": "export", "export": "export",
+    "ai": "nl_sql", "ии": "nl_sql", "llm": "nl_sql", "нл": "nl_sql",
+    "напиши": "nl_sql",
+}
+
+
+def mask_password(text: str) -> str:
+    """Спрятать пароль из «sql вход <логин> <пароль>» (логи, телеметрия).
+
+    Пароль — весь остаток строки (может содержать пробелы). Команды без
+    пароля и любой другой текст возвращаются без изменений.
+    """
+    if not text:
+        return text
+    m = re.search(
+        r"""(?i)\b(?:sql|скл)\s+(?:вход|войти|login|log)\s+"""
+        r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
+        text)
+    if not m:
+        return text
+    return text[:m.start(2)] + "***"
+
+
+def _sqlweb_table_token(rest: str) -> tuple[str, str]:
+    """Первый токен-имя таблицы: («имя», остаток) или ("", rest)."""
+    m = re.match(r"^\s*([^\s;,]+)\s*(.*)$", rest, re.S)
+    if not m:
+        return "", rest
+    return m.group(1), m.group(2)
+
+
+def _sqlweb_sort(rest: str) -> tuple[Optional[list[dict]], str]:
+    """`сорт колонка:desc` -> ([{'column': …, 'direction': …}], остаток)."""
+    m = _SQL_SORT_RE.search(rest)
+    if not m:
+        return None, rest
+    direction = _SQLWEB_DIRECTION.get(
+        (m.group(2) or "asc").lower()[:4], "asc")
+    spec = [{"column": m.group(1).strip("`\"'"),
+             "direction": direction}]
+    cleaned = rest[:m.start()] + " " + rest[m.end():]
+    return spec, cleaned.strip()
+
+
+def parse_sqlweb(text: str) -> Optional[dict]:
+    """Команды режима SQL-сервера (префикс «sql …») -> intent 'sqlweb'.
+
+    Возвращает None, если сообщение не начинается с «sql»/«скл» — тогда
+    parse() разбирает его как обычную команду бота.
+    """
+    if not text:
+        return None
+    m = _SQL_PREFIX_RE.match(text.strip())
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+    cm = _SQL_CMD_RE.match(rest)
+    if not cm:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+    word = cm.group(1).lower()
+    body = (cm.group(2) or "").strip()
+
+    # неопознанное слово — справка (LLM-фолбэк для SQL-режима не применяется)
+    cmd = _SQLWEB_CMDS.get(word)
+    if cmd is None:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+    p: dict = {"cmd": cmd}
+
+    if cmd in ("help", "logout", "who", "server", "connections"):
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "nl_sql":
+        # `sql ai <фраза>` — LLM сама пишет SQL по описанию (см.
+        # sqlweb_service.op_ai_sql). Разбирается ДО номера подключения:
+        # фраза может начинаться с числа («10 последних строк …»).
+        p["phrase"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "login":
+        # Логин в кавычках может содержать пробелы; пароль — остаток строки
+        # и тоже может содержать пробелы.
+        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        if quoted:
+            p["login"] = quoted.group(2).strip()
+            p["password"] = (quoted.group(3) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            p["login"] = mm.group(1) if mm else ""
+            p["password"] = (mm.group(2) or "").strip() if mm else ""
+        return {"intent": "sqlweb", "params": p}
+
+    # --- команды с опциональным номером подключения ------------------------
+    num: Optional[int] = None
+    if cmd not in ("next", "prev"):
+        nm = _SQL_NUM_RE.match(body)
+        if nm:
+            num = int(nm.group(1))
+            body = nm.group(2)
+        elif re.fullmatch(r"\d{1,3}", body.strip()):
+            # номер без остального текста: «sql таблицы 1» / «sql базы 2»
+            num = int(body.strip())
+            body = ""
+    if num is not None:
+        p["num"] = num
+
+    if cmd == "databases":
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "tables":
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        p["database"] = database
+        p["search"] = search
+        # остаётся голый текст без ключевых слов? — это тоже поиск по имени
+        if not search and body and not _SQL_DB_RE.search(body):
+            p["search"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "structure":
+        # `sql структура [N] <таблица> [база <имя>]`
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        table, _ = _sqlweb_table_token(body)
+        p["table"] = table
+        p["database"] = database
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("rows",):
+        sort, body = _sqlweb_sort(body)
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        pm = _SQL_PAGE_RE.search(body)
+        page = 1
+        if pm:
+            page = int(pm.group(1))
+            body = body[:pm.start()] + " " + body[pm.end():]
+        table, rest_tok = _sqlweb_table_token(body.strip())
+        p.update({"table": table, "page": page, "search": search,
+                  "sort": sort, "database": database})
+        if not table and rest_tok:
+            p["table"] = rest_tok.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("next", "prev"):
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "search":
+        table, tail = _sqlweb_table_token(body)
+        p.update({"table": table, "search": tail.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("query", "script"):
+        p["sql"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "insert":
+        table, pairs = _sqlweb_table_token(body)
+        p.update({"table": table, "pairs": pairs.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "update":
+        table, tail = _sqlweb_table_token(body)
+        key, pairs = _sqlweb_table_token(tail)
+        p.update({"table": table, "key": key, "pairs": pairs.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "delete":
+        # `sql удалить таблицу <имя>` — удаление ТАБЛИЦЫ (drop), иначе строки
+        first = body.split(None, 1)
+        if first and first[0].lower() in ("таблицу", "таблица", "table"):
+            tail = first[1] if len(first) > 1 else ""
+            nm = _SQL_NUM_RE.match(tail)
+            if nm:
+                p["num"] = int(nm.group(1))
+                tail = nm.group(2)
+            table, _ = _sqlweb_table_token(tail)
+            p["cmd"] = "drop"
+            p["table"] = table
+            return {"intent": "sqlweb", "params": p}
+        table, tail = _sqlweb_table_token(body)
+        key, _ = _sqlweb_table_token(tail)
+        p.update({"table": table, "key": key})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "truncate":
+        table, _ = _sqlweb_table_token(body)
+        p["table"] = table
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "export":
+        # `sql экспорт xlsx|csv [N] <таблица> [искать <текст>]`
+        mm = re.match(r"^(xlsx|csv|excel|xls)\s+(.*)$", body, re.I | re.S)
+        fmt = "xlsx"
+        if mm:
+            fmt = "csv" if mm.group(1).lower() == "csv" else "xlsx"
+            body = mm.group(2)
+            # номер подключения может идти после формата: «sql экспорт csv 1 …»
+            nm = _SQL_NUM_RE.match(body)
+            if nm and "num" not in p:
+                p["num"] = int(nm.group(1))
+                body = nm.group(2)
+            elif re.fullmatch(r"\d{1,3}", body.strip()) and "num" not in p:
+                p["num"] = int(body.strip())
+                body = ""
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        table, _ = _sqlweb_table_token(body.strip())
+        p.update({"fmt": fmt, "table": table, "search": search})
+        return {"intent": "sqlweb", "params": p}
+
+    return {"intent": "sqlweb", "params": {"cmd": "help"}}

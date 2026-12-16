@@ -18,7 +18,7 @@ API (аналог server.ts):
   DELETE /api/errors/{id}             — удалить запись
   DELETE /api/errors                  — очистить решённые
   GET/PUT /api/settings               — чтение/сохранение .env (секреты маскируются)
-  POST /api/settings/test-db|test-rc|test-llm — проверки подключений
+  POST /api/settings/test-db|test-rc|test-llm|test-sqlweb — проверки подключений
   POST /api/auth/login                — вход (пользователи MySQL или пароль из .env)
   POST /api/auth/logout               — выход (сброс сессии)
   GET  /api/auth/me                   — текущая сессия и режим авторизации
@@ -65,6 +65,8 @@ SECRET_KEYS = (
     "LLM_API_KEY",
     "ALERT_HTTP_TOKEN",
     "WEB_UI_PASSWORD",
+    "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD",
 )
 
 SETTING_KEYS = (
@@ -82,6 +84,14 @@ SETTING_KEYS = (
     "DB_AUTH_USERS_TABLE", "DB_AUTH_ROLES_TABLE", "DB_AUTH_ROLES_DATA_TABLE",
     "DB_AUTH_ADMIN_ROLE", "DB_AUTH_BOT_FEATURE",
     "DB_AUTH_COL_LOGIN", "DB_AUTH_COL_PASSWORD", "DB_AUTH_COL_ROLE",
+    # режим SQL-сервера Sql-web-client (sqlweb_*.py)
+    "SQLWEB_ENABLED", "SQLWEB_BASE_URL", "SQLWEB_LOGIN", "SQLWEB_PASSWORD",
+    "SQLWEB_ADMIN_PASSWORD", "SQLWEB_SESSION_HOURS",
+    "SQLWEB_DEFAULT_CONNECTION_ID", "SQLWEB_TIMEOUT", "SQLWEB_PAGE_SIZE",
+    "SQLWEB_MAX_ROWS_IN_CHAT", "SQLWEB_CELL_LIMIT",
+    "SQLWEB_VERIFY_SSL", "SQLWEB_CA_BUNDLE",
+    "SQLWEB_LLM_ENABLED", "SQLWEB_LLM_SQL", "SQLWEB_LLM_MAX_TABLES",
+    "SQLWEB_LLM_SCHEMA_LIMIT", "SQLWEB_QUERY_PDF", "SQLWEB_PDF_ROWS_MIN",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -130,6 +140,28 @@ ENV_DEFAULTS: dict[str, str] = {
     "DB_AUTH_COL_LOGIN": "",
     "DB_AUTH_COL_PASSWORD": "",
     "DB_AUTH_COL_ROLE": "Role",
+    # --- режим SQL-сервера Sql-web-client (sqlweb_*.py) ----------------------
+    # Дефолты задания: сервер D-0215:8000, сервисная учётка admin/admin —
+    # это начальный администратор сервера Sql-web-client (bootstrap_admin).
+    "SQLWEB_ENABLED": "true",
+    "SQLWEB_BASE_URL": "http://D-0215:8000",
+    "SQLWEB_LOGIN": "admin",
+    "SQLWEB_PASSWORD": "admin",
+    "SQLWEB_ADMIN_PASSWORD": "",
+    "SQLWEB_SESSION_HOURS": "4",
+    "SQLWEB_DEFAULT_CONNECTION_ID": "0",
+    "SQLWEB_TIMEOUT": "30",
+    "SQLWEB_PAGE_SIZE": "10",
+    "SQLWEB_MAX_ROWS_IN_CHAT": "25",
+    "SQLWEB_CELL_LIMIT": "24",
+    "SQLWEB_VERIFY_SSL": "true",
+    "SQLWEB_CA_BUNDLE": "",
+    "SQLWEB_LLM_ENABLED": "true",
+    "SQLWEB_LLM_SQL": "true",
+    "SQLWEB_LLM_MAX_TABLES": "40",
+    "SQLWEB_LLM_SCHEMA_LIMIT": "3",
+    "SQLWEB_QUERY_PDF": "true",
+    "SQLWEB_PDF_ROWS_MIN": "50",
 }
 
 # Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
@@ -651,6 +683,15 @@ def create_app(manager: BotManager) -> FastAPI:
         clear: dict[str, bool] = {
             sk: bool(clear_secrets.get(sk)) for sk in SECRET_KEYS}
         save_settings(updates, clear)
+        # сервисный клиент Sql-web-client строится из настроек один раз:
+        # после правки SQLWEB_* сбрасываем, чтобы новая учётка/адрес
+        # подхватились без перезапуска (см. sqlweb_service.drop_client)
+        try:
+            import sqlweb_service
+            sqlweb_service.drop_client()
+            sqlweb_service.reset_limits_cache()
+        except Exception:                                # noqa: BLE001
+            pass
         manager.append_log("SYSTEM", "settings",
                            "Конфигурация .env обновлена через веб-консоль")
         return {"ok": True, "requiresRestart": True, **get_masked_settings()}
@@ -711,6 +752,61 @@ def create_app(manager: BotManager) -> FastAPI:
             return {"ok": False,
                     "latencyMs": int((time.monotonic() - started) * 1000),
                     "error": str(e)}
+
+    @app.post("/api/settings/test-sqlweb")
+    async def test_sqlweb(payload: dict = Body(default={})):
+        """Проверка сервера Sql-web-client (SQL-режим бота).
+
+        Шаги: GET /api/health (без входа) -> вход сервисной учёткой
+        -> список подключений -> мягкий выход. Значения берутся из формы
+        консоли (body.values), пароль — из body, иначе из .env (маскируется,
+        поэтому в форме пусто — берётся сохранённый/дефолт admin).
+        """
+        raw = get_raw_settings()
+        body = payload.get("values") or {}
+        base_url = str(body.get("SQLWEB_BASE_URL")
+                       or raw.get("SQLWEB_BASE_URL") or "").strip()
+        login = str(body.get("SQLWEB_LOGIN")
+                    or raw.get("SQLWEB_LOGIN") or "").strip() or "admin"
+        # секрет в форме пуст (маскируется): пустое поле = сохранённое значение
+        password = str(body.get("SQLWEB_PASSWORD") or "").strip() \
+            or str(raw.get("SQLWEB_PASSWORD") or "").strip() or "admin"
+        if not _valid_http_url(base_url):
+            return {"ok": False, "latencyMs": 0,
+                    "error": "Некорректный SQLWEB_BASE_URL (нужен http://...)"}
+        try:
+            timeout = float(str(body.get("SQLWEB_TIMEOUT")
+                                or raw.get("SQLWEB_TIMEOUT") or "8") or 8.0)
+        except ValueError:
+            timeout = 8.0
+        timeout = min(max(timeout, 3.0), 15.0)
+        started = time.monotonic()
+        import sqlweb_client
+        try:
+            client = sqlweb_client.SqlWebClient(base_url, login, password,
+                                                timeout=timeout)
+            health = client.health()                 # без авторизации
+            try:
+                conns = client.connections()          # вход + список
+            except sqlweb_client.SqlWebError:
+                conns = []
+            role = str((client.user or {}).get("role") or "?")
+            client.logout()                           # мягко, ошибки игнорируются
+            return {
+                "ok": True,
+                "latencyMs": int((time.monotonic() - started) * 1000),
+                "info": (f"сервер v{health.get('version') or '?'} "
+                         f"(env: {health.get('app_env') or '?'}); вход "
+                         f"{login} (роль {role}); подключений: {len(conns)}"),
+            }
+        except sqlweb_client.SqlWebError as e:
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": str(e)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                    "error": f"{type(e).__name__}: {e}"}
 
     # ------------------------------------------------------------ websocket
     @app.websocket("/ws")

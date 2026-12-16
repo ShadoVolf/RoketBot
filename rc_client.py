@@ -91,8 +91,13 @@ class RocketChatClient:
 
     @staticmethod
     def _preview(text: Optional[str], limit: int = 160) -> str:
-        """Текст для лога: в одну строку, обрезанный."""
-        flat = " ".join((text or "").split())
+        """Текст для лога: в одну строку, обрезанный.
+
+        Пароль из «sql вход <логин> <пароль>» маскируется — секреты не
+        попадают в журнал приложения.
+        """
+        from chat_parser import mask_password
+        flat = mask_password(" ".join((text or "").split()))
         return flat if len(flat) <= limit else flat[:limit] + "…"
 
     def _apply_ssl_settings(self) -> None:
