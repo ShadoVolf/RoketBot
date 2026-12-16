@@ -392,7 +392,7 @@ Rocket.Chat + телеметрия bot_engagement_events (intent, отклик, 
 | --- | --- | --- |
 | `ai_parser.parse` | `LLM_ENABLED` | Переводит любую фразу в команду бота (JSON `{"intent","params"}`) |
 | `sqlweb_llm.parse_command` | `LLM_ENABLED` + `SQLWEB_LLM_ENABLED` | Переводит фразу вошедшего администратора в команду SQL-режима |
-| `sqlweb_llm.generate_sql` | `LLM_ENABLED` + `SQLWEB_LLM_SQL` | Пишет SQL по описанию (`sql ai <фраза>`) |
+| `sqlweb_llm.generate_sql` | `LLM_ENABLED` + `SQLWEB_LLM_SQL` | Пишет SQL по описанию (`sql ai <фраза>` и `sql показать <фраза>`) |
 
 ### 6.1. Разбор фраз SQL-режима (`sqlweb_llm.parse_command`)
 
@@ -534,7 +534,8 @@ merge/grant/revoke).
 `op_script`, `op_insert`, `op_update` (показ текущей строки и дифа,
 поиск строки по PK через фильтр `rows(eq)`), `op_delete` (превью строки),
 `op_truncate`, `op_drop_table`, `op_export` (файл во временный
-`reports_dir`, после отправки удаляется), `op_ai_sql`, `op_help`.
+`reports_dir`, после отправки удаляется), `op_ai_sql`, `op_ai_sql_show`
+(показ написанного LLM SQL без выполнения), `op_help`.
 
 ### 7.3. Обработчик (`handlers._do_sqlweb`)
 
@@ -546,7 +547,9 @@ merge/grant/revoke).
   (`upload_file`, при неудаче — страницами-картинками через
   `pdf_pages_png`); файл после отправки удаляется;
 * диспетчер `_sqlweb_dispatch` — прямое сопоставление `cmd` → `op_*`;
-  команда `nl_sql` (из `sql ai`) вызывает `op_ai_sql`;
+  команда `nl_sql` (из `sql ai`) вызывает `op_ai_sql`, `nl_sql_show`
+  (из `sql показать`) — `op_ai_sql_show`; обе команды разбираются до
+  номера подключения (фраза может начинаться с числа);
 * телеметрия: `intent=sqlweb.<команда>`, текст команды маскируется
   `mask_password`.
 
@@ -756,7 +759,7 @@ curl -X POST http://localhost:8085/alert \
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
 | `SQLWEB_LLM_ENABLED` | `true` | Разбор естественных фраз SQL-режима |
-| `SQLWEB_LLM_SQL` | `true` | Генерация SQL по `sql ai` |
+| `SQLWEB_LLM_SQL` | `true` | Генерация SQL по `sql ai` и `sql показать` |
 | `SQLWEB_LLM_MAX_TABLES` | `40` | Имён таблиц в контексте схемы |
 | `SQLWEB_LLM_SCHEMA_LIMIT` | `3` | Для скольких таблиц брать колонки |
 | `SQLWEB_QUERY_PDF` | `true` | Большие выборки полным PDF |
@@ -801,7 +804,7 @@ curl -X POST http://localhost:8085/alert \
    * LLM-помощники отключаемы; в LLM уходят только фраза и схема;
      сгенерированный SQL показывается в чате, один оператор, `;` запрещён,
      `parse_command` не может открыть/закрыть сессию и вызвать
-     login/logout/help;
+     login/logout/help; `sql показать` выводит SQL в чат без выполнения;
    * аудит — на стороне сервера Sql-web-client (operation_log, error_log,
      query_history).
 4. **Alert-сервер**: опциональный токен `X-Alert-Token`; `GET /health`
@@ -879,7 +882,7 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 | Файл | Покрытие |
 | --- | --- |
 | `tests_sqlweb.py` | ~100 проверок режима SQL: заглушка REST API Sql-web-client на localhost (http.server); клиент (вход, refresh после 401, операции, ошибки), парсер (все команды, маска пароля, несовпадение со старыми командами), сервис (сессии, лимит попыток, пары значений, форматирование, confirm-поток, фолбэк-вход без БД), обработчик |
-| `tests_sqlweb_llm.py` | ~70 проверок LLM-помощников: заглушки REST API + OpenAI-совместимого LLM-сервера; парсер `sql ai`, выключатели, белые списки, сортировка; генерация SQL (markdown/второй оператор/голый SQL/пустой с notes); `op_ai_sql` (SELECT / UPDATE-подтверждение / ошибки); PDF (порог, превью, выключатель); NL-фолбэк handlers; ключи веб-консоли |
+| `tests_sqlweb_llm.py` | ~80 проверок LLM-помощников: заглушки REST API + OpenAI-совместимого LLM-сервера; парсер `sql ai` и `sql показать`, выключатели, белые списки, сортировка; генерация SQL (markdown/второй оператор/голый SQL/пустой с notes); `op_ai_sql` (SELECT / UPDATE-подтверждение / ошибки), `op_ai_sql_show` (SQL в чате, ничего не выполняется); PDF (порог, превью, выключатель); NL-фолбэк handlers; ключи веб-консоли |
 | `tests_multi_msk.py` | Статистика по нескольким МСК: режимы общая/раздельная, выбор замеров, разрешение МСК |
 | `tests_spec_loadtype.py` | Тип измерения (LoadType), нагрузочная ёмкость, нормы резонансов/шумов в таблице спецификации |
 
