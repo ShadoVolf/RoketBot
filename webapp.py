@@ -80,7 +80,8 @@ SETTING_KEYS = (
     "LLM_ENABLED", "LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY",
     "LLM_TIMEOUT", "LLM_TEMPERATURE", "LLM_MAX_TOKENS",
     "BOT_REPORTS_DIR", "BOT_LOG_LEVEL", "BOT_MAX_ROWS_IN_CHAT", "BOT_FONTS_DIR",
-    "ALERT_CHANNEL", "ALERT_HTTP_HOST", "ALERT_HTTP_PORT", "ALERT_HTTP_TOKEN",
+    "ALERT_CHANNEL", "PSI_CHANNEL",
+    "ALERT_HTTP_HOST", "ALERT_HTTP_PORT", "ALERT_HTTP_TOKEN",
     # авторизация веб-консоли (auth_service.py)
     "WEB_UI_PASSWORD", "WEB_UI_SESSION_HOURS",
     "DB_AUTH_USERS_TABLE", "DB_AUTH_ROLES_TABLE", "DB_AUTH_ROLES_DATA_TABLE",
@@ -135,6 +136,9 @@ ENV_DEFAULTS: dict[str, str] = {
     "BOT_MAX_ROWS_IN_CHAT": "60",
     "BOT_FONTS_DIR": "./fonts",
     "ALERT_CHANNEL": "alerts",
+    # Канал ПСИ (Start/Stop установок с портала Main): по умолчанию
+    # PKRF_Notification, меняется в веб-консоли (alert_server.py).
+    "PSI_CHANNEL": "PKRF_Notification",
     "ALERT_HTTP_HOST": "0.0.0.0",
     "ALERT_HTTP_PORT": "8085",
     "ALERT_HTTP_TOKEN": "",

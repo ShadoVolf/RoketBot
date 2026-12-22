@@ -591,7 +591,7 @@ python alert_server.py   # отдельный процесс; порт ALERT_HTT
 .env:
 ```
 ALERT_CHANNEL=alerts          # канал трансляции (общий)
-PSI_CHANNEL=psi               # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок)
+PSI_CHANNEL=PKRF_Notification # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок)
 ALERT_HTTP_HOST=0.0.0.0
 ALERT_HTTP_PORT=8085
 ALERT_HTTP_TOKEN=change-me-secret   # необязательно; тогда заголовок X-Alert-Token;
@@ -614,7 +614,8 @@ curl -X POST http://localhost:8085/psi \
   -d '{"level":"info","source":"ПСИ-3 (серийный 1234)","text":"Запуск программы ПСИ"}'
 ```
 
-Канал по умолчанию — `psi` (задаётся `PSI_CHANNEL` в `.env`). Бот должен
+Канал по умолчанию — `PKRF_Notification` (задаётся `PSI_CHANNEL` в `.env`
+или на вкладке «Настройки» веб-консоли: раздел «Прочее»). Бот должен
 быть участником этого канала. Если канал не создать заранее, Rocket.Chat
 может отклонить отправку — ошибка видна в логе alert-сервера
 (`HTTP 502: chat.postMessage`).

@@ -39,8 +39,9 @@ GET /health -> {"ok": true} (проверка живости, без отпра�
 
 Переменные окружения (.env): RC_URL, RC_BOT_USER, RC_BOT_PASSWORD,
   ALERT_CHANNEL=alerts            # канал трансляции (общий)
-  PSI_CHANNEL=psi                 # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок);
-                                  # по умолчанию "psi" - создать канал с ботом
+  PSI_CHANNEL=PKRF_Notification   # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок);
+                                  # по умолчанию "PKRF_Notification",
+                                  # меняется в веб-консоли (Настройки)
   ALERT_HTTP_HOST=0.0.0.0
   ALERT_HTTP_PORT=8085
   ALERT_HTTP_TOKEN=change-me-secret  # если задан, требуется заголовок
@@ -87,7 +88,8 @@ _client: Optional[RocketChatClient] = None
 _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
 # ОТДЕЛЬНЫЙ канал ПСИ: события Start/Stop установок ПСИ (Main, StateEvent)
 # дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
-_psi_channel = os.environ.get("PSI_CHANNEL", "psi").strip().lstrip("#")
+_psi_channel = os.environ.get(
+    "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
 
 
 def normalize_level(raw) -> tuple[str, str, str]:
