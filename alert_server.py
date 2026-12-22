@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP-сервер приёма сообщений от оборудования -> канал Rocket.Chat.
+"""HTTP-сервер приёма сообщений от оборудования -> каналы Rocket.Chat.
 
 Отдельный сервис (ветка feature/alert-http-server): оборудование/скрипты
 шлют POST на /alert, сервер транслирует сообщение в заданный канал чата.
@@ -19,6 +19,18 @@
   }
 Ответ: {"ok": true} либо {"ok": false, "error": "..."} с кодом 400/401/500.
 
+Канал ПСИ — ОТДЕЛЬНЫЙ канал Rocket.Chat. Сообщения о запуске/остановке
+программ ПСИ (StateEvent Start/Stop с портала Main) идут в канал
+PSI_CHANNEL, а не в общий ALERT_CHANNEL. Маршрутизация: поле
+"type": "psi" в JSON ИЛИ отдельный путь POST /psi. Пример:
+
+  POST /psi
+  {
+    "level":  "info",
+    "source": "ПСИ-3 (серийный 1234)",
+    "text":   "Запуск программы ПСИ"
+  }
+
 GET /health -> {"ok": true} (проверка живости, без отправки в чат).
 
 Запуск:
@@ -26,7 +38,9 @@ GET /health -> {"ok": true} (проверка живости, без отпра�
   либо из веб-консоли (кнопка «Alert-сервер»): create_server() в потоке.
 
 Переменные окружения (.env): RC_URL, RC_BOT_USER, RC_BOT_PASSWORD,
-  ALERT_CHANNEL=alerts            # канал трансляции
+  ALERT_CHANNEL=alerts            # канал трансляции (общий)
+  PSI_CHANNEL=psi                 # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок);
+                                  # по умолчанию "psi" - создать канал с ботом
   ALERT_HTTP_HOST=0.0.0.0
   ALERT_HTTP_PORT=8085
   ALERT_HTTP_TOKEN=change-me-secret  # если задан, требуется заголовок
@@ -71,6 +85,9 @@ _LEVEL_ALIASES: dict[str, str] = {
 
 _client: Optional[RocketChatClient] = None
 _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
+# ОТДЕЛЬНЫЙ канал ПСИ: события Start/Stop установок ПСИ (Main, StateEvent)
+# дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
+_psi_channel = os.environ.get("PSI_CHANNEL", "psi").strip().lstrip("#")
 
 
 def normalize_level(raw) -> tuple[str, str, str]:
@@ -135,13 +152,14 @@ class AlertHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------- routes
     def do_GET(self):                                    # noqa: N802
-        if self.path.rstrip("/") in ("/health", "/alert"):
+        if self.path.rstrip("/") in ("/health", "/alert", "/psi"):
             self._reply(200, {"ok": True, "service": "rocketbot-alert"})
         else:
             self._reply(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):                                   # noqa: N802
-        if self.path.rstrip("/") not in ("/alert", "/message"):
+        path = self.path.rstrip("/")
+        if path not in ("/alert", "/message", "/psi"):
             self._reply(404, {"ok": False, "error": "not found"})
             return
         if not self._authorized():
@@ -152,11 +170,19 @@ class AlertHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as e:
             self._reply(400, {"ok": False, "error": f"неверный JSON: {e}"})
             return
+        # Канал доставки: /psi - всегда канал ПСИ; /alert - по полю
+        # type="psi" (клиент может слать всё на один путь); иначе общий канал
+        if path == "/psi":
+            channel = _psi_channel
+        elif str(data.get("type") or "").strip().lower() == "psi":
+            channel = _psi_channel
+        else:
+            channel = _alert_channel
         try:
             message = format_alert(
                 data.get("level"), data.get("source"),
                 data.get("text") or data.get("message"))
-            send_to_channel(_alert_channel, message)
+            send_to_channel(channel, message)
         except RocketChatError as e:
             log.error("Отправка не удалась: %s", e)
             error_log_service.log_error(
@@ -174,7 +200,7 @@ class AlertHandler(BaseHTTPRequestHandler):
             )
             self._reply(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
             return
-        log.info("Отправлено в #%s: %s", _alert_channel, message.splitlines()[0])
+        log.info("Отправлено в #%s: %s", channel, message.splitlines()[0])
         self._reply(200, {"ok": True})
 
     def log_message(self, fmt, *args):                   # noqa: A003
@@ -211,8 +237,13 @@ def create_server(host: Optional[str] = None,
         )
     if not _alert_channel:
         log.warning("ALERT_CHANNEL не задан — сообщения будут отклоняться")
-    log.info("HTTP-сервер оповещений: http://%s:%s -> канал #%s",
-             resolved_host, resolved_port, _alert_channel or "?")
+    if not _psi_channel:
+        log.warning("PSI_CHANNEL пустой — события ПСИ (Start/Stop) будут "
+                    "отклоняться; задайте PSI_CHANNEL в .env")
+    log.info("HTTP-сервер оповещений: http://%s:%s -> каналы #%s (общий), "
+             "#%s (ПСИ Start/Stop)",
+             resolved_host, resolved_port, _alert_channel or "?",
+             _psi_channel or "?")
     return ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
 
 

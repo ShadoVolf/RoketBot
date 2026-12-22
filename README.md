@@ -590,12 +590,34 @@ python alert_server.py   # отдельный процесс; порт ALERT_HTT
 
 .env:
 ```
-ALERT_CHANNEL=alerts          # канал трансляции
+ALERT_CHANNEL=alerts          # канал трансляции (общий)
+PSI_CHANNEL=psi               # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок)
 ALERT_HTTP_HOST=0.0.0.0
 ALERT_HTTP_PORT=8085
 ALERT_HTTP_TOKEN=change-me-secret   # необязательно; тогда заголовок X-Alert-Token;
                                     # только латиница/цифры (ASCII) — см. ниже
 ```
+
+### Канал ПСИ (Start/Stop программ установок)
+
+События запуска/остановки программ ПСИ (StateEvent Start/Stop) с портала
+Main дублируются в **отдельный канал** `PSI_CHANNEL` и не попадают в общий
+`ALERT_CHANNEL`. Маршрутизация — двумя способами:
+
+- отдельный путь: `POST /psi` — сообщение всегда идёт в канал ПСИ;
+- поле типа: `POST /alert` с `"type": "psi"` — тот же результат
+  (удобно, если клиент шлёт всё на один путь).
+
+```bash
+curl -X POST http://localhost:8085/psi \
+  -H 'Content-Type: application/json' \
+  -d '{"level":"info","source":"ПСИ-3 (серийный 1234)","text":"Запуск программы ПСИ"}'
+```
+
+Канал по умолчанию — `psi` (задаётся `PSI_CHANNEL` в `.env`). Бот должен
+быть участником этого канала. Если канал не создать заранее, Rocket.Chat
+может отклонить отправку — ошибка видна в логе alert-сервера
+(`HTTP 502: chat.postMessage`).
 
 **Важно про токен.** Токен передаётся в HTTP-заголовке `X-Alert-Token`,
 поэтому он может состоять только из ASCII-символов (латиница, цифры,
