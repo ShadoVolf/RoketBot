@@ -717,6 +717,14 @@ def create_app(manager: BotManager) -> FastAPI:
         clear: dict[str, bool] = {
             sk: bool(clear_secrets.get(sk)) for sk in SECRET_KEYS}
         save_settings(updates, clear)
+        # каналы alert-сервера (ALERT_CHANNEL/PSI_CHANNEL) подхватываются
+        # работающим сервером сразу после сохранения настроек — без
+        # перезапуска (alert_server.reload_channels перечитывает env)
+        try:
+            import alert_server
+            channels = alert_server.reload_channels()
+        except Exception:                                # noqa: BLE001
+            channels = None
         # сервисный клиент Sql-web-client строится из настроек один раз:
         # после правки SQLWEB_* сбрасываем, чтобы новая учётка/адрес
         # подхватились без перезапуска (см. sqlweb_service.drop_client)
@@ -733,7 +741,11 @@ def create_app(manager: BotManager) -> FastAPI:
         except Exception:                                # noqa: BLE001
             pass
         manager.append_log("SYSTEM", "settings",
-                           "Конфигурация .env обновлена через веб-консоль")
+                           "Конфигурация .env обновлена через веб-консоль"
+                           + ("" if not channels else
+                              f"; каналы alert-сервера: #"
+                              f"{channels['alertChannel'] or '?'} (общий), #"
+                              f"{channels['psiChannel'] or '?'} (ПСИ)"))
         return {"ok": True, "requiresRestart": True, **get_masked_settings()}
 
     @app.post("/api/settings/test-db")

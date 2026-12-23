@@ -698,16 +698,18 @@ const SETTINGS_SCHEMA = [
     ["DOCSWEB_COMMANDS_ENABLED", "Сохранённые команды включены (DOCSWEB_COMMANDS_ENABLED)"],
     ["DOCSWEB_COMMANDS_FILE", "Файл хранилища команд, пусто = data/docsweb_commands.json (DOCSWEB_COMMANDS_FILE)"],
   ]},
+  { legend: "Alert-сервер (оповещения от оборудования)", fields: [
+    ["ALERT_CHANNEL", "Общий канал оповещений (ALERT_CHANNEL)"],
+    ["PSI_CHANNEL", "Канал событий ПСИ Start/Stop, по умолчанию PKRF_Notification (PSI_CHANNEL)"],
+    ["ALERT_HTTP_HOST", "Alert: хост (ALERT_HTTP_HOST)"],
+    ["ALERT_HTTP_PORT", "Alert: порт (ALERT_HTTP_PORT)"],
+    ["ALERT_HTTP_TOKEN", "Alert: токен (ALERT_HTTP_TOKEN)", "secret"],
+  ]},
   { legend: "Прочее", fields: [
     ["BOT_REPORTS_DIR", "Папка PDF-отчётов (BOT_REPORTS_DIR)"],
     ["BOT_LOG_LEVEL", "Уровень логов (BOT_LOG_LEVEL)"],
     ["BOT_MAX_ROWS_IN_CHAT", "Макс. строк в чате (BOT_MAX_ROWS_IN_CHAT)"],
     ["BOT_FONTS_DIR", "Папка шрифтов (BOT_FONTS_DIR)"],
-    ["ALERT_CHANNEL", "Канал alert-сервера (ALERT_CHANNEL)"],
-    ["PSI_CHANNEL", "Канал событий ПСИ Start/Stop, по умолчанию PKRF_Notification (PSI_CHANNEL)"],
-    ["ALERT_HTTP_HOST", "Alert: хост (ALERT_HTTP_HOST)"],
-    ["ALERT_HTTP_PORT", "Alert: порт (ALERT_HTTP_PORT)"],
-    ["ALERT_HTTP_TOKEN", "Alert: токен (ALERT_HTTP_TOKEN)", "secret"],
   ]},
   { legend: "Авторизация веб-консоли", fields: [
     ["WEB_UI_PASSWORD", "Пароль без БД (WEB_UI_PASSWORD)", "secret"],

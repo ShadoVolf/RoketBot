@@ -31,6 +31,11 @@ PSI_CHANNEL, а не в общий ALERT_CHANNEL. Маршрутизация: п
     "text":   "Запуск программы ПСИ"
   }
 
+При старте (create_server) сервер отправляет в каналы сообщение
+«✅ Alert-сервер запущен …»: в канал ПСИ и в общий канал (в каждый,
+если он задан; при совпадении каналов — одно сообщение). Ошибка
+отправки не мешает работе сервера — пишется в лог и журнал ошибок.
+
 GET /health -> {"ok": true} (проверка живости, без отправки в чат).
 
 Запуск:
@@ -39,9 +44,15 @@ GET /health -> {"ok": true} (проверка живости, без отпра�
 
 Переменные окружения (.env): RC_URL, RC_BOT_USER, RC_BOT_PASSWORD,
   ALERT_CHANNEL=alerts            # канал трансляции (общий)
-  PSI_CHANNEL=PKRF_Notification   # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок);
-                                  # по умолчанию "PKRF_Notification",
-                                  # меняется в веб-консоли (Настройки)
+  PSI_CHANNEL=PKRF_Notification   # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop
+                                  # установок); по умолчанию
+                                  # "PKRF_Notification", меняется
+                                  # в веб-консоли (Настройки -> раздел
+                                  # «Alert-сервер (оповещения от
+                                  # оборудования)»). Смена каналов
+                                  # подхватывается РАБОТАЮЩИМ сервером
+                                  # сразу после сохранения настроек
+                                  # (reload_channels), без перезапуска
   ALERT_HTTP_HOST=0.0.0.0
   ALERT_HTTP_PORT=8085
   ALERT_HTTP_TOKEN=change-me-secret  # если задан, требуется заголовок
@@ -90,6 +101,63 @@ _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
 # дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
 _psi_channel = os.environ.get(
     "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
+
+
+def _startup_message() -> str:
+    """Сообщение о запуске alert-сервера (общее для всех каналов)."""
+    stamp = time.strftime("%d.%m.%Y %H:%M:%S")
+    return (
+        "✅ Alert-сервер запущен и принимает оповещения.\n"
+        f"POST /alert -> #{_alert_channel or '?'} (общие оповещения), "
+        f"POST /psi -> #{_psi_channel or '?'} (события ПСИ Start/Stop).\n"
+        f"_{stamp}_"
+    )
+
+
+def reload_channels() -> dict:
+    """Перечитать каналы из переменных окружения (после сохранения
+    настроек в веб-консоли; см. webapp.put_settings -> save_settings,
+    которая обновляет os.environ).
+
+    Возвращает текущие значения — веб-консоль показывает их в логе
+    сохранения настроек.
+    """
+    global _alert_channel, _psi_channel
+    _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
+    _psi_channel = os.environ.get(
+        "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
+    return {"alertChannel": _alert_channel, "psiChannel": _psi_channel}
+
+
+def _notify_started() -> None:
+    """Сообщение о запуске в каналы (канал ПСИ и общий канал).
+
+    Ошибка отправки не прерывает запуск сервера: она логируется и
+    попадает в журнал ошибок (error_log_service), а сервер продолжает
+    принимать запросы — канал может стать доступным позже.
+    """
+    if not _psi_channel and not _alert_channel:
+        log.warning("Каналы не заданы — стартовое сообщение не отправлено "
+                    "(ALERT_CHANNEL/PSI_CHANNEL пустые)")
+        return
+    targets: list[str] = []
+    if _psi_channel:
+        targets.append(_psi_channel)
+    # если общий канал совпадает с каналом ПСИ — не дублируем сообщение
+    if _alert_channel and _alert_channel != _psi_channel:
+        targets.append(_alert_channel)
+    for channel in targets:
+        try:
+            send_to_channel(channel, _startup_message())
+            log.info("Стартовое сообщение отправлено в #%s", channel)
+        except Exception as e:                       # noqa: BLE001
+            log.error("Не удалось отправить стартовое сообщение в #%s: %s",
+                      channel, e)
+            error_log_service.log_error(
+                f"Alert server: стартовое сообщение в #{channel} не "
+                f"отправлено: {e}",
+                level="warning", source="rocketbot.alert_server", exc=e,
+            )
 
 
 def normalize_level(raw) -> tuple[str, str, str]:
@@ -246,7 +314,12 @@ def create_server(host: Optional[str] = None,
              "#%s (ПСИ Start/Stop)",
              resolved_host, resolved_port, _alert_channel or "?",
              _psi_channel or "?")
-    return ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    server = ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    # сообщение о запуске в каналы (ПСИ + общий) — после привязки порта,
+    # чтобы отправка (таймаут до 15 с) не задерживала открытие сервера;
+    # ошибка отправки не мешает работе
+    _notify_started()
+    return server
 
 
 def main() -> None:
