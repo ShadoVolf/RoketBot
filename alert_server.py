@@ -33,6 +33,10 @@ PSI_CHANNEL, а не в общий ALERT_CHANNEL. Маршрутизация: п
 
 GET /health -> {"ok": true} (проверка живости, без отправки в чат).
 
+При старте (create_server) в канал ПСИ отправляется стартовое сообщение
+«Alert-сервер запущен» с адресом прослушивания и списком каналов —
+в чате сразу видно, что сервер оповещений поднялся.
+
 Запуск:
   python alert_server.py                     # отдельный сервис
   либо из веб-консоли (кнопка «Alert-сервер»): create_server() в потоке.
@@ -119,6 +123,32 @@ def send_to_channel(channel: str, text: str) -> None:
     if not data.get("success"):
         raise RocketChatError(
             f"chat.postMessage: {data.get('error') or data}")
+
+
+def _send_startup_notice(host: str, port: int) -> None:
+    """Стартовое сообщение в канал ПСИ при запуске alert-сервера.
+
+    Уходит в _psi_channel (PSI_CHANNEL, по умолчанию PKRF_Notification) —
+    тот же канал, куда идут Start/Stop установок: в чате видно, что сервер
+    оповещений поднялся и на каком адресе принимает POST /alert и /psi.
+    Ошибка отправки НЕ прерывает запуск сервера (только лог + запись в
+    журнал ошибок): недоступный чат не должен блокировать HTTP-сервер.
+    """
+    stamp = time.strftime("%d.%m.%Y %H:%M:%S")
+    text = (f"🚀 Alert-сервер запущен | RocketBot\n"
+            f"POST http://{host}:{port}/alert и /psi -> каналы: "
+            f"#{_alert_channel or '?'} (общий), #{_psi_channel or '?'} (ПСИ)\n"
+            f"_{stamp}_")
+    try:
+        send_to_channel(_psi_channel, text)
+        log.info("Стартовое сообщение отправлено в #%s", _psi_channel)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("Стартовое сообщение не отправлено в #%s: %s",
+                    _psi_channel, e)
+        error_log_service.log_error(
+            f"Alert startup notice failed: {e}",
+            level="warning", source="rocketbot.alert_server", exc=e,
+        )
 
 
 class AlertHandler(BaseHTTPRequestHandler):
@@ -233,7 +263,9 @@ def create_server(host: Optional[str] = None,
     в этом случае клиент Rocket.Chat создаётся лениво при первом вызове.
     Перед созданием перечитываются каналы (ALERT_CHANNEL/PSI_CHANNEL) из
     os.environ: смена настроек в веб-консоли применяется перезапуском
-    кнопки «Alert-сервер», без перезапуска всего бота.
+    кнопки «Alert-сервер», без перезапуска всего бота. После создания
+    сервера в канал ПСИ (PSI_CHANNEL) отправляется стартовое сообщение
+    «Alert-сервер запущен».
     """
     global _client
     _refresh_channels()
@@ -266,7 +298,10 @@ def create_server(host: Optional[str] = None,
              "#%s (ПСИ Start/Stop)",
              resolved_host, resolved_port, _alert_channel or "?",
              _psi_channel or "?")
-    return ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    server = ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    # Стартовое сообщение в канал ПСИ (PKRF_Notification): сервер поднялся
+    _send_startup_notice(resolved_host, resolved_port)
+    return server
 
 
 def main() -> None:
