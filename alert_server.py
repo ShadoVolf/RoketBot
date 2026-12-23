@@ -88,7 +88,9 @@ _LEVELS: dict[str, tuple[str, str]] = {
 }
 _LEVEL_ALIASES: dict[str, str] = {
     "инфо": "info", "информация": "info", "information": "info",
+    "info": "info",
     "внимание": "warning", "предупреждение": "warning", "warn": "warning",
+    "warning": "warning",
     "ошибка": "error", "error": "error", "err": "error",
     "авария": "critical", "аварийный": "critical", "критично": "critical",
     "critical": "critical", "crit": "critical", "alarm": "critical",
