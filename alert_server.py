@@ -85,11 +85,8 @@ _LEVEL_ALIASES: dict[str, str] = {
 }
 
 _client: Optional[RocketChatClient] = None
-_alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
-# ОТДЕЛЬНЫЙ канал ПСИ: события Start/Stop установок ПСИ (Main, StateEvent)
-# дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
-_psi_channel = os.environ.get(
-    "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
+_alert_channel = ""
+_psi_channel = ""
 
 
 def normalize_level(raw) -> tuple[str, str, str]:
@@ -209,14 +206,37 @@ class AlertHandler(BaseHTTPRequestHandler):
         log.debug("%s - %s", self.address_string(), fmt % args)
 
 
+def _refresh_channels() -> None:
+    """Перечитать каналы из env при (пере)запуске alert-сервера.
+
+    Раньше _alert_channel/_psi_channel вычислялись ОДИН раз при импорте
+    модуля: смена ALERT_CHANNEL/PSI_CHANNEL в веб-консоли (Настройки) не
+    применялась кнопкой «Alert-сервер» (модуль уже в sys.modules),
+    сообщения уходили в СТАРЫЙ канал до полного перезапуска бота.
+    """
+    global _alert_channel, _psi_channel
+    _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
+    # ОТДЕЛЬНЫЙ канал ПСИ: события Start/Stop установок ПСИ (Main, StateEvent)
+    # дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
+    _psi_channel = os.environ.get(
+        "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
+
+
+_refresh_channels()
+
+
 def create_server(host: Optional[str] = None,
                   port: Optional[int] = None) -> ThreadingHTTPServer:
     """Создать HTTP-сервер оповещений.
 
     Может вызываться из веб-консоли (bot_manager запускает его в потоке) —
     в этом случае клиент Rocket.Chat создаётся лениво при первом вызове.
+    Перед созданием перечитываются каналы (ALERT_CHANNEL/PSI_CHANNEL) из
+    os.environ: смена настроек в веб-консоли применяется перезапуском
+    кнопки «Alert-сервер», без перезапуска всего бота.
     """
     global _client
+    _refresh_channels()
     if _client is None:
         _client = RocketChatClient(
             SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
