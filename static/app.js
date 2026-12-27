@@ -704,6 +704,7 @@ const SETTINGS_SCHEMA = [
     ["BOT_MAX_ROWS_IN_CHAT", "Макс. строк в чате (BOT_MAX_ROWS_IN_CHAT)"],
     ["BOT_FONTS_DIR", "Папка шрифтов (BOT_FONTS_DIR)"],
     ["ALERT_CHANNEL", "Канал alert-сервера (ALERT_CHANNEL)"],
+    ["PSI_CHANNEL", "Канал событий ПСИ Start/Stop, по умолчанию PKRF_Notification (PSI_CHANNEL)"],
     ["ALERT_HTTP_HOST", "Alert: хост (ALERT_HTTP_HOST)"],
     ["ALERT_HTTP_PORT", "Alert: порт (ALERT_HTTP_PORT)"],
     ["ALERT_HTTP_TOKEN", "Alert: токен (ALERT_HTTP_TOKEN)", "secret"],

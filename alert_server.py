@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP-сервер приёма сообщений от оборудования -> канал Rocket.Chat.
+"""HTTP-сервер приёма сообщений от оборудования -> каналы Rocket.Chat.
 
 Отдельный сервис (ветка feature/alert-http-server): оборудование/скрипты
 шлют POST на /alert, сервер транслирует сообщение в заданный канал чата.
@@ -19,14 +19,33 @@
   }
 Ответ: {"ok": true} либо {"ok": false, "error": "..."} с кодом 400/401/500.
 
+Канал ПСИ — ОТДЕЛЬНЫЙ канал Rocket.Chat. Сообщения о запуске/остановке
+программ ПСИ (StateEvent Start/Stop с портала Main) идут в канал
+PSI_CHANNEL, а не в общий ALERT_CHANNEL. Маршрутизация: поле
+"type": "psi" в JSON ИЛИ отдельный путь POST /psi. Пример:
+
+  POST /psi
+  {
+    "level":  "info",
+    "source": "ПСИ-3 (серийный 1234)",
+    "text":   "Запуск программы ПСИ"
+  }
+
 GET /health -> {"ok": true} (проверка живости, без отправки в чат).
+
+При старте (create_server) в канал ПСИ отправляется стартовое сообщение
+«Alert-сервер запущен» с адресом прослушивания и списком каналов —
+в чате сразу видно, что сервер оповещений поднялся.
 
 Запуск:
   python alert_server.py                     # отдельный сервис
   либо из веб-консоли (кнопка «Alert-сервер»): create_server() в потоке.
 
 Переменные окружения (.env): RC_URL, RC_BOT_USER, RC_BOT_PASSWORD,
-  ALERT_CHANNEL=alerts            # канал трансляции
+  ALERT_CHANNEL=alerts            # канал трансляции (общий)
+  PSI_CHANNEL=PKRF_Notification   # ОТДЕЛЬНЫЙ канал ПСИ (Start/Stop установок);
+                                  # по умолчанию "PKRF_Notification",
+                                  # меняется в веб-консоли (Настройки)
   ALERT_HTTP_HOST=0.0.0.0
   ALERT_HTTP_PORT=8085
   ALERT_HTTP_TOKEN=change-me-secret  # если задан, требуется заголовок
@@ -70,7 +89,8 @@ _LEVEL_ALIASES: dict[str, str] = {
 }
 
 _client: Optional[RocketChatClient] = None
-_alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
+_alert_channel = ""
+_psi_channel = ""
 
 
 def normalize_level(raw) -> tuple[str, str, str]:
@@ -105,6 +125,32 @@ def send_to_channel(channel: str, text: str) -> None:
             f"chat.postMessage: {data.get('error') or data}")
 
 
+def _send_startup_notice(host: str, port: int) -> None:
+    """Стартовое сообщение в канал ПСИ при запуске alert-сервера.
+
+    Уходит в _psi_channel (PSI_CHANNEL, по умолчанию PKRF_Notification) —
+    тот же канал, куда идут Start/Stop установок: в чате видно, что сервер
+    оповещений поднялся и на каком адресе принимает POST /alert и /psi.
+    Ошибка отправки НЕ прерывает запуск сервера (только лог + запись в
+    журнал ошибок): недоступный чат не должен блокировать HTTP-сервер.
+    """
+    stamp = time.strftime("%d.%m.%Y %H:%M:%S")
+    text = (f"🚀 Alert-сервер запущен | RocketBot\n"
+            f"POST http://{host}:{port}/alert и /psi -> каналы: "
+            f"#{_alert_channel or '?'} (общий), #{_psi_channel or '?'} (ПСИ)\n"
+            f"_{stamp}_")
+    try:
+        send_to_channel(_psi_channel, text)
+        log.info("Стартовое сообщение отправлено в #%s", _psi_channel)
+    except Exception as e:                               # noqa: BLE001
+        log.warning("Стартовое сообщение не отправлено в #%s: %s",
+                    _psi_channel, e)
+        error_log_service.log_error(
+            f"Alert startup notice failed: {e}",
+            level="warning", source="rocketbot.alert_server", exc=e,
+        )
+
+
 class AlertHandler(BaseHTTPRequestHandler):
     server_version = "RocketBotAlert/1.0"
 
@@ -135,13 +181,14 @@ class AlertHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------- routes
     def do_GET(self):                                    # noqa: N802
-        if self.path.rstrip("/") in ("/health", "/alert"):
+        if self.path.rstrip("/") in ("/health", "/alert", "/psi"):
             self._reply(200, {"ok": True, "service": "rocketbot-alert"})
         else:
             self._reply(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):                                   # noqa: N802
-        if self.path.rstrip("/") not in ("/alert", "/message"):
+        path = self.path.rstrip("/")
+        if path not in ("/alert", "/message", "/psi"):
             self._reply(404, {"ok": False, "error": "not found"})
             return
         if not self._authorized():
@@ -152,11 +199,19 @@ class AlertHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as e:
             self._reply(400, {"ok": False, "error": f"неверный JSON: {e}"})
             return
+        # Канал доставки: /psi - всегда канал ПСИ; /alert - по полю
+        # type="psi" (клиент может слать всё на один путь); иначе общий канал
+        if path == "/psi":
+            channel = _psi_channel
+        elif str(data.get("type") or "").strip().lower() == "psi":
+            channel = _psi_channel
+        else:
+            channel = _alert_channel
         try:
             message = format_alert(
                 data.get("level"), data.get("source"),
                 data.get("text") or data.get("message"))
-            send_to_channel(_alert_channel, message)
+            send_to_channel(channel, message)
         except RocketChatError as e:
             log.error("Отправка не удалась: %s", e)
             error_log_service.log_error(
@@ -174,11 +229,30 @@ class AlertHandler(BaseHTTPRequestHandler):
             )
             self._reply(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
             return
-        log.info("Отправлено в #%s: %s", _alert_channel, message.splitlines()[0])
+        log.info("Отправлено в #%s: %s", channel, message.splitlines()[0])
         self._reply(200, {"ok": True})
 
     def log_message(self, fmt, *args):                   # noqa: A003
         log.debug("%s - %s", self.address_string(), fmt % args)
+
+
+def _refresh_channels() -> None:
+    """Перечитать каналы из env при (пере)запуске alert-сервера.
+
+    Раньше _alert_channel/_psi_channel вычислялись ОДИН раз при импорте
+    модуля: смена ALERT_CHANNEL/PSI_CHANNEL в веб-консоли (Настройки) не
+    применялась кнопкой «Alert-сервер» (модуль уже в sys.modules),
+    сообщения уходили в СТАРЫЙ канал до полного перезапуска бота.
+    """
+    global _alert_channel, _psi_channel
+    _alert_channel = os.environ.get("ALERT_CHANNEL", "").strip().lstrip("#")
+    # ОТДЕЛЬНЫЙ канал ПСИ: события Start/Stop установок ПСИ (Main, StateEvent)
+    # дублируются сюда и НЕ попадают в общий канал ALERT_CHANNEL.
+    _psi_channel = os.environ.get(
+        "PSI_CHANNEL", "PKRF_Notification").strip().lstrip("#")
+
+
+_refresh_channels()
 
 
 def create_server(host: Optional[str] = None,
@@ -187,8 +261,14 @@ def create_server(host: Optional[str] = None,
 
     Может вызываться из веб-консоли (bot_manager запускает его в потоке) —
     в этом случае клиент Rocket.Chat создаётся лениво при первом вызове.
+    Перед созданием перечитываются каналы (ALERT_CHANNEL/PSI_CHANNEL) из
+    os.environ: смена настроек в веб-консоли применяется перезапуском
+    кнопки «Alert-сервер», без перезапуска всего бота. После создания
+    сервера в канал ПСИ (PSI_CHANNEL) отправляется стартовое сообщение
+    «Alert-сервер запущен».
     """
     global _client
+    _refresh_channels()
     if _client is None:
         _client = RocketChatClient(
             SETTINGS.rc_url, SETTINGS.rc_bot_user, SETTINGS.rc_bot_password)
@@ -211,9 +291,17 @@ def create_server(host: Optional[str] = None,
         )
     if not _alert_channel:
         log.warning("ALERT_CHANNEL не задан — сообщения будут отклоняться")
-    log.info("HTTP-сервер оповещений: http://%s:%s -> канал #%s",
-             resolved_host, resolved_port, _alert_channel or "?")
-    return ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    if not _psi_channel:
+        log.warning("PSI_CHANNEL пустой — события ПСИ (Start/Stop) будут "
+                    "отклоняться; задайте PSI_CHANNEL в .env")
+    log.info("HTTP-сервер оповещений: http://%s:%s -> каналы #%s (общий), "
+             "#%s (ПСИ Start/Stop)",
+             resolved_host, resolved_port, _alert_channel or "?",
+             _psi_channel or "?")
+    server = ThreadingHTTPServer((resolved_host, resolved_port), AlertHandler)
+    # Стартовое сообщение в канал ПСИ (PKRF_Notification): сервер поднялся
+    _send_startup_notice(resolved_host, resolved_port)
+    return server
 
 
 def main() -> None:
