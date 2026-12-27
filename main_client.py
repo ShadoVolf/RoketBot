@@ -1,9 +1,20 @@
-"""HTTP-клиент портала Main (сервер NPK2) — скриншоты W2200 в чат.
+"""HTTP-клиент портала Main (серверы приложений NPK2) — скриншоты W2200.
 
-Скриншоты экранов установок хранятся на диске СЕРВЕРА Main (каталог
-W2200_SCREENS_DIRECTORY), в БД — только метаданные (w2200_screens).
-Отдаёт PNG страница ``w2200Shot.jsp?ID=<строка w2200_screens>`` — как и
-весь портал, страница требует входа (сессия ``loginuser``, AccessLevel <= 10).
+Скриншоты экранов установок хранятся на диске СЕРВЕРОВ приложений Main
+(каталог W2200_SCREENS_DIRECTORY), в БД — только метаданные
+(w2200_screens). Отдаёт PNG страница ``w2200Shot.jsp?ID=<строка
+w2200_screens>`` — как и весь портал, страница требует входа (сессия
+``loginuser``, AccessLevel <= 10).
+
+Адреса серверов берутся АВТОМАТИЧЕСКИ из таблицы ``serverlist`` MySQL-БД
+бота (как ``Servers.listServers("Aplication")`` на портале Main):
+серверы типа Application (в таблице пишется 'Aplication') c Active=1 И
+Online=1. PNG-файл лежит на диске ТОГО сервера, куда установка прислала
+скрин, поэтому картинка ищется на ВСЕХ серверах по очереди
+(fetch_screenshot) — отдаёт сервер, у которого файл есть; ни один не
+ответил PNG -> «Скрин не найден» с перечнем проверенных серверов.
+Таблица serverlist недоступна/пуста -> запасной адрес MAIN_BASE_URL
+из .env (как раньше, один сервер).
 
 Вход выполняется САМ бот — пароль в чат вводить не нужно:
 
@@ -22,8 +33,9 @@ W2200_SCREENS_DIRECTORY), в БД — только метаданные (w2200_s
 При ответе 401 клиент входит заново и повторяет запрос один раз
 (сессия могла протухнуть). Пароль нигде не логируется.
 
-MAIN_BASE_URL пуст -> get_client() возвращает None: команда «скрин …»
-показывает метаданные из БД без картинки (подсказка — задать адрес).
+Ни serverlist, ни MAIN_BASE_URL не заданы -> get_servers() возвращает
+пустой список: команда «скрин …» показывает метаданные из БД без
+картинки (fetch_screenshot объяснит, что настроить).
 """
 from __future__ import annotations
 
@@ -43,6 +55,11 @@ log = logging.getLogger(__name__)
 # уровень доступа, при котором портал пускает на w2200Shot.jsp (как
 # index.jsp / w2200Shot.jsp: AccessLevel <= 10)
 _MAX_ACCESS_LEVEL = 10
+
+# тип сервера приложений в serverlist: в данных пишется 'Aplication',
+# допускаем и правильное 'Application' (выборка то же, что
+# Servers.listServers("Aplication") на портале Main)
+_SERVER_TYPE_SQL = "(`Type` = 'Aplication' OR `Type` = 'Application')"
 
 
 class MainPortalError(RuntimeError):
@@ -159,14 +176,189 @@ class MainPortalClient:
 
 # ------------------------------------------------------------- фабрика
 _client: Optional[MainPortalClient] = None
+# клиенты серверов из serverlist, по адресу (сессия сохраняется между
+# запросами; серверы меняются редко — кэш живёт до reset_client)
+_clients_by_url: dict[str, MainPortalClient] = {}
+
+
+def list_app_servers() -> list[dict]:
+    """Серверы приложений из таблицы serverlist БД бота — адреса берутся
+    из MySQL АВТОМАТИЧЕСКИ (MAIN_BASE_URL не нужен).
+
+    Отбор как в Servers.listServers("Aplication") / getActiveServer на
+    портале Main: тип Application (в таблице пишется 'Aplication'),
+    Active=1 И Online=1. Пример выборки (serverlist):
+
+      (1, 'C-0561', '127.0.0.1', 8084, 1, 1, 'Aplication', ...)
+      (7, 'D-0215', 'D-0215',  8080, 1, 1, 'Aplication', ...)
+      (13, 'MES1',  'MES1',     8080, 1, 1, 'Aplication', ...)
+      (37, 'MES2',  'MES2',     8080, 1, 1, 'Aplication', ...)
+
+    Возвращает [{id, name, ip, port, url}], url = схема://IP:Port
+    (MAIN_SERVER_SCHEME, по умолчанию http). Таблица недоступна/пуста -> []
+    (вызывающий код откатывается на MAIN_BASE_URL).
+    """
+    table = (SETTINGS.main_serverlist_table or "serverlist").strip()
+    # имя таблицы в MySQL зависит от регистра: в БД бота она может быть
+    # 'serverlist', в коде Main — 'ServerList'; пробуем оба написания
+    variants = [table]
+    alt = table[0].swapcase() + table[1:]
+    if alt.lower() == table.lower() and alt != table:
+        variants.append(alt)
+    sql = (f"SELECT `ID`, `Name`, `IP`, `Port` FROM `{{t}}` "
+           f"WHERE {_SERVER_TYPE_SQL} AND `Active` = 1 AND `Online` = 1 "
+           f"ORDER BY CAST(`ID` AS SIGNED)")
+    rows: list[dict] = []
+    last_err: Optional[Exception] = None
+    for name in variants:
+        try:
+            rows = db.fetchall(sql.format(t=name))
+            break
+        except Exception as e:                      # noqa: BLE001
+            last_err = e
+    else:
+        log.warning("serverlist: не прочитана (%s): %s", table, last_err)
+        return []
+    out = []
+    for r in rows:
+        ip = str(r.get("IP") or "").strip()
+        port = str(r.get("Port") or "").strip()
+        if not ip or not port.isdigit():
+            continue
+        out.append({
+            "id": str(r.get("ID") or "").strip(),
+            "name": str(r.get("Name") or "").strip(),
+            "ip": ip,
+            "port": port,
+            "url": (f"{SETTINGS.main_server_scheme}://{ip}:{port}"),
+        })
+    return out
+
+
+def server_label(server: Optional[dict]) -> str:
+    """Сервер для сообщений чата: 'D-0215 (D-0215:8080)' или адрес из .env."""
+    if not server:
+        return ""
+    ip, port = server.get("ip"), server.get("port")
+    host = f"{ip}:{port}" if ip and port else server.get("url") or ""
+    name = server.get("name") or server.get("id") or ""
+    return f"{name} ({host})" if name and host else (name or host)
+
+
+def _credentials() -> tuple[str, str]:
+    """(login, password): MAIN_LOGIN/MAIN_PASSWORD либо автовход из БД."""
+    login, password = SETTINGS.main_login, SETTINGS.main_password
+    if not login or not password:
+        auto = _autologin_credentials()
+        if auto is not None:
+            login, password = auto
+    return login, password
+
+
+def _client_for(url: str) -> MainPortalClient:
+    """Клиент портала конкретного сервера (кэш по адресу).
+
+    Таймаут для серверов из serverlist короче основного
+    (MAIN_SERVERS_TIMEOUT): перебор нескольких серверов не должен
+    занимать минуты, зависший сервер пропускается быстро.
+    """
+    c = _clients_by_url.get(url)
+    if c is None:
+        login, password = _credentials()
+        c = MainPortalClient(
+            url, login, password,
+            timeout=min(SETTINGS.main_servers_timeout, SETTINGS.main_timeout),
+            verify_ssl=SETTINGS.main_verify_ssl,
+            ca_bundle=SETTINGS.main_ca_bundle or None)
+        _clients_by_url[url] = c
+    return c
+
+
+def get_servers() -> list[tuple[dict, MainPortalClient]]:
+    """[(сервер, клиент)] для поиска скриншота.
+
+    Адреса — из таблицы serverlist (тип Application, Active=1, Online=1,
+    см. list_app_servers); если таблица недоступна или пуста — запасной
+    вариант MAIN_BASE_URL из .env (один сервер, как раньше).
+    """
+    servers = list_app_servers()
+    if not servers:
+        base = (SETTINGS.main_base_url or "").strip()
+        if not base:
+            return []
+        servers = [{"id": "", "name": "", "ip": "", "port": "", "url": base}]
+    out: list[tuple[dict, MainPortalClient]] = []
+    for s in servers:
+        try:
+            out.append((s, _client_for(s["url"])))
+        except MainPortalError as e:
+            log.warning("Main: сервер %s пропущен: %s", s.get("url"), e)
+    return out
+
+
+def fetch_screenshot(screen_id: int,
+                     thumb: bool = False) -> tuple[bytes, dict]:
+    """PNG скриншота со ВСЕХ серверов приложений: (байты, сервер-источник).
+
+    PNG-файл лежит на диске ТОГО сервера, куда установка прислала скрин
+    (UploadScreenShot), метаданные в БД общие — поэтому запрос
+    ``w2200Shot.jsp?ID=..`` повторяется на каждом сервере из serverlist
+    (Active=1, Online=1): отдаёт сервер, у которого файл есть. Сервер,
+    ответивший не-PNG/404/недоступный, пропускается — пробуем следующий
+    (как restoreFromServers в ArchiveFileDownload портала Main).
+
+    Ни один сервер не отдал PNG -> MainPortalError «Скрин не найден»
+    с перечнем проверенных серверов и краткой причиной по каждому.
+    Адресов нет вовсе (serverlist пуст и MAIN_BASE_URL не задан) ->
+    MainPortalError с подсказкой, что настроить.
+    """
+    servers = get_servers()
+    if not servers:
+        raise MainPortalError(
+            "PNG-картинка не получена: нет адресов серверов приложений — "
+            "таблица serverlist в БД недоступна/пуста и MAIN_BASE_URL "
+            "не задан (добавьте адрес портала в .env либо создайте "
+            "таблицу serverlist на сервере Main)")
+    tried: list[str] = []
+    for server, client in servers:
+        label = server_label(server)
+        try:
+            png = client.get_screenshot(screen_id, thumb=thumb)
+            log.info("Скрин W2200 ID %s: получен с сервера %s",
+                     screen_id, label)
+            return png, server
+        except MainPortalError as e:
+            reason = _short_reason(e)
+            log.info("Скрин W2200 ID %s: сервер %s — %s", screen_id, label, e)
+            tried.append(f"{label} — {reason}" if label else reason)
+    raise MainPortalError(
+        f"Скрин не найден (строка ID {screen_id}): "
+        + ("; ".join(tried) if tried else "серверы не отвечают")
+        + ". Проверены серверы: "
+        + ", ".join(server_label(s) or s.get("url", "?") for s, _ in servers))
+
+
+def _short_reason(e: Exception) -> str:
+    """Причина отказа сервера одним-двумя словами (для итогового списка)."""
+    s = str(e)
+    if "не найден" in s:
+        return "файла нет"
+    if "недоступен" in s or "Timeout" in s or "timed out" in s.lower():
+        return "недоступен"
+    if "не отдал PNG" in s:
+        return "не PNG"
+    if "не прошёл" in s or "Не задана учётка" in s:
+        return "вход не прошёл"
+    return "ошибка"
 
 
 def get_client() -> Optional[MainPortalClient]:
-    """Клиент портала Main или None, если MAIN_BASE_URL не задан.
+    """Клиент портала Main из MAIN_BASE_URL или None (адрес не задан).
 
     Учётка: MAIN_LOGIN/MAIN_PASSWORD из .env, иначе — автовход
     (пользователь из таблицы «пользователи», см. _autologin_credentials).
-    Ошибки входа не бросаются здесь — проявятся при первом запросе.
+    Для поиска скриншотов по всем серверам использовать fetch_screenshot/
+    get_servers; этот клиент — запасной одиночный адрес из .env.
     """
     global _client
     if _client is not None:
@@ -196,9 +388,10 @@ def get_client() -> Optional[MainPortalClient]:
 
 
 def reset_client() -> None:
-    """Сбросить клиент (после смены MAIN_* настроек в веб-консоли)."""
+    """Сбросить клиентов (после смены MAIN_* настроек в веб-консоли)."""
     global _client
     _client = None
+    _clients_by_url.clear()
 
 
 def _autologin_credentials() -> Optional[tuple[str, str]]:

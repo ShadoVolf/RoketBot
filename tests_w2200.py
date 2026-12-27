@@ -13,10 +13,14 @@ HTTP-обмен с порталом Main имитирует FakeSession (вме�
     RUN/STOP, свежесть 30 мин, Δ температур, разрешение установки
     (серийный/Program_ID/IP), метаданные скриншотов, форматирование,
     ошибка «таблицы нет» с подсказкой миграции Main;
-  * main_client: вход POST /CheckUser, повторный вход после 401,
-    PNG по w2200Shot.jsp, 404, автовход учёткой из таблицы «пользователи»;
-  * handlers: полный цикл `w2200` и `скрин <№>` — PNG приходит в чат,
-    пароль из чата НЕ запрашивается.
+  * main_client: адреса серверов из таблицы serverlist (Active=1,
+    Online=1, тип Aplication), перебор ВСЕХ серверов для PNG (первый
+    без файла — берём у следующего), «Скрин не найден» при отсутствии
+    на всех, откат на MAIN_BASE_URL без serverlist, вход
+    POST /CheckUser, повторный вход после 401, PNG по w2200Shot.jsp,
+    404, автовход учёткой из таблицы «пользователи»;
+  * handlers: полный цикл `w2200` и `скрин <№>` — PNG приходит в чат
+    с сервером-источником, пароль из чата НЕ запрашивается.
 """
 from __future__ import annotations
 
@@ -26,6 +30,8 @@ import tempfile
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from pathlib import Path
+
+import requests
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
@@ -104,9 +110,23 @@ _POI_ROWS = [
 ]
 _MACHINES_ROWS = [{"ID": "2", "Type": "W2200"}]
 
+# serverlist: активные серверы приложений (как в дампе БД); порты разные,
+# чтобы адреса в тесте были различимы
+_SERVERLIST_ROWS = [
+    {"ID": 1, "Name": "C-0561", "IP": "127.0.0.1", "Port": 8084},
+    {"ID": 7, "Name": "D-0215", "IP": "127.0.0.1", "Port": 8080},
+    {"ID": 13, "Name": "MES1", "IP": "127.0.0.1", "Port": 8081},
+    {"ID": 37, "Name": "MES2", "IP": "127.0.0.1", "Port": 8082},
+]
+# SQL-запросы мока (проверка фильтров Active/Online/Type в serverlist)
+_SQL_LOG: list[str] = []
+
 
 def _mock_fetchall(sql, params=None):
     sql_l = (sql or "").lower()
+    _SQL_LOG.append(sql or "")
+    if "from `serverlist`" in sql_l:
+        return [dict(r) for r in _SERVERLIST_ROWS]
     if "from `w2200_status`" in sql_l:
         return [dict(r) for r in _STATUS_ROWS]
     if "from `w2200_screens`" in sql_l:
@@ -456,6 +476,132 @@ def test_main_client() -> None:
         M.SETTINGS, M._client = saved_settings, saved_client
 
 
+def test_main_client_servers() -> None:
+    print("[3b] main_client: serverlist — перебор всех серверов")
+    import main_client as M
+
+    M.reset_client()
+
+    servers = M.list_app_servers()
+    check("serverlist прочитана: 4 сервера приложений", len(servers) == 4,
+          str(servers))
+    check("URL сервера из IP:Port",
+          any(s["url"] == "http://127.0.0.1:8080" and s["name"] == "D-0215"
+              for s in servers), str(servers))
+    sql = next((s for s in _SQL_LOG if "serverlist" in s.lower()), "")
+    check("отбор Active=1 И Online=1, тип Aplication",
+          "`active` = 1" in sql.lower() and "`online` = 1" in sql.lower()
+          and "aplication" in sql.lower(), sql[:160])
+    check("server_label: 'MES1 (127.0.0.1:8081)'",
+          M.server_label(servers[2]) == "MES1 (127.0.0.1:8081)",
+          M.server_label(servers[2]))
+
+    # клиент на каждый сервер из serverlist
+    pairs = M.get_servers()
+    check("get_servers: сервер+клиент на каждую строку", len(pairs) == 4,
+          str(len(pairs)))
+
+    # PNG: первый сервер не имеет файла (404) — берём у следующего
+    M._clients_by_url.clear()
+    miss, has = _FakePortalSession(), _FakePortalSession()
+    miss.miss_ids.add("555")
+    c1 = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
+    c1.session, c1.timeout = miss, 5.0
+    c2 = M.MainPortalClient(servers[1]["url"], "7", "svc-pass")
+    c2.session, c2.timeout = has, 5.0
+    M._clients_by_url[servers[0]["url"]] = c1
+    M._clients_by_url[servers[1]["url"]] = c2
+    png, server = M.fetch_screenshot(555)
+    check("первый сервер без файла — PNG у второго",
+          png == has.png and server == servers[1],
+          f"{server if isinstance(server, dict) else server!r}")
+    posts = [c for c in has.calls if c[0] == "POST"
+             and c[1].endswith("/CheckUser")]
+    check("вход выполнялся и на втором сервере", len(posts) == 1,
+          str(posts[:1]))
+
+    # файла нет НИГДЕ -> «Скрин не найден» с перечнем серверов
+    M._clients_by_url.clear()
+    for s in servers:
+        c = M.MainPortalClient(s["url"], "7", "svc-pass")
+        f = _FakePortalSession()
+        f.miss_ids.add("555")
+        c.session, c.timeout = f, 5.0
+        M._clients_by_url[s["url"]] = c
+    try:
+        M.fetch_screenshot(555)
+        check("нет нигде — исключение", False, "не бросил исключение")
+    except M.MainPortalError as e:
+        msg = str(e)
+        check("нет нигде — «Скрин не найден» + перечень серверов",
+              "Скрин не найден" in msg and "C-0561" in msg and "MES2" in msg,
+              msg[:200])
+        check("нет нигде — причина по каждому серверу",
+              msg.count("файла нет") == 4, msg[:300])
+
+    # недоступный сервер пропускается, PNG берётся у живого:
+    # C-0561 «висит» (ConnectionError), D-0215/MES2 без файла (404)
+    M._clients_by_url.clear()
+    dead = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
+
+    class _DeadSession:
+        def post(self, *a, **kw):
+            raise requests.ConnectionError("refused")
+
+        def get(self, *a, **kw):
+            raise requests.ConnectionError("refused")
+
+    dead.session = _DeadSession()
+    dead.timeout = 2.0
+    M._clients_by_url[servers[0]["url"]] = dead
+    for idx in (1, 3):
+        c = M.MainPortalClient(servers[idx]["url"], "7", "svc-pass")
+        f = _FakePortalSession()
+        f.miss_ids.add("555")
+        c.session, c.timeout = f, 5.0
+        M._clients_by_url[servers[idx]["url"]] = c
+    ok = M.MainPortalClient(servers[2]["url"], "7", "svc-pass")
+    okf = _FakePortalSession()
+    ok.session, ok.timeout = okf, 5.0
+    M._clients_by_url[servers[2]["url"]] = ok
+    png, server = M.fetch_screenshot(555)
+    check("недоступный сервер пропущен — PNG с живого",
+          png == okf.png and server == servers[2],
+          f"{server!r}")
+
+    # serverlist недоступна + MAIN_BASE_URL не задан -> понятная ошибка
+    saved_settings = M.SETTINGS
+    try:
+        M.SETTINGS = SimpleNamespace(main_base_url="", main_login="",
+                                     main_password="", main_autologin=True,
+                                     main_timeout=30.0, main_verify_ssl=True,
+                                     main_ca_bundle="",
+                                     main_serverlist_table="serverlist",
+                                     main_server_scheme="http",
+                                     main_servers_timeout=10.0)
+        orig_fetchall = db_mod.fetchall
+        db_mod.fetchall = lambda sql, params=None: []
+        M._clients_by_url.clear()
+        try:
+            M.fetch_screenshot(555)
+            check("адресов нет — исключение", False, "не бросил исключение")
+        except M.MainPortalError as e:
+            check("адресов нет — подсказка про serverlist/MAIN_BASE_URL",
+                  "serverlist" in str(e) and "MAIN_BASE_URL" in str(e),
+                  str(e)[:200])
+        # serverlist пуста -> откат на одиночный адрес MAIN_BASE_URL
+        M.SETTINGS = SimpleNamespace(**dict(M.SETTINGS.__dict__,
+                                            main_base_url="http://10.0.0.5:8080"))
+        pairs = M.get_servers()
+        check("serverlist пуста — откат на MAIN_BASE_URL (один сервер)",
+              len(pairs) == 1 and pairs[0][0]["url"] == "http://10.0.0.5:8080",
+              str([p[0] for p in pairs]))
+        db_mod.fetchall = orig_fetchall
+    finally:
+        M.SETTINGS = saved_settings
+        M.reset_client()
+
+
 # ==========================================================================
 # 4. handlers: полный цикл команд в чате
 # ==========================================================================
@@ -485,11 +631,16 @@ def test_handlers() -> None:
     from handlers import CommandHandler
     from rc_client import Incoming
 
+    # клиенты всех серверов из serverlist с фейковыми сессиями: скрин
+    # отдает первый сервер (C-0561) — как в жизни файл есть у того, кому
+    # установка прислала скрин
+    servers = M.list_app_servers()
+    M._clients_by_url.clear()
     fake_portal = _FakePortalSession()
-    client = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
-    client.session = fake_portal
-    client.timeout = 5.0
-    M._client = client
+    for s in servers:
+        c = M.MainPortalClient(s["url"], "7", "svc-pass")
+        c.session, c.timeout = fake_portal, 5.0
+        M._clients_by_url[s["url"]] = c
 
     fake = _FakeRc()
     h = CommandHandler(fake)  # type: ignore[arg-type]
@@ -524,9 +675,10 @@ def test_handlers() -> None:
     check("«скрин 76648»: PNG-файл загружен в чат",
           len(fake.files) == 1 and fake.files[0][1] == fake_portal.png,
           str(fake.files)[:200])
-    check("«скрин 76648»: подпись с именем файла",
-          fake.files and "W2200_76648_20261221_160530.png" in fake.files[0][2],
-          str(fake.files)[:200])
+    check("«скрин 76648»: подпись с именем файла и сервером-источником",
+          fake.files and "W2200_76648_20261221_160530.png" in fake.files[0][2]
+          and "C-0561 (127.0.0.1:8084)" in fake.files[0][2],
+          str(fake.files)[:300])
     check("пароль в чат не запрашивался",
           not any("пароль" in t.lower() for t in fake.sent),
           str(fake.sent)[:200])
@@ -536,23 +688,44 @@ def test_handlers() -> None:
           any("[ERR]" in t and "не найдена" in t for t in fake.sent),
           str(fake.sent)[:300])
 
-    # портал недоступен (сеть) — метаданные всё равно приходят
+    # все серверы недоступны (сеть) — метаданные всё равно приходят
     class _DeadPortal:
         def get_screenshot(self, screen_id, thumb=False):
             raise M.MainPortalError("Портал Main недоступен: connection refused")
 
-    saved = M._client
-    M._client = _DeadPortal()
+    saved = dict(M._clients_by_url)
     try:
+        M._clients_by_url.clear()
+        for s in servers:
+            M._clients_by_url[s["url"]] = _DeadPortal()
         _send("скрин 76648")
-        check("портал недоступен — метаданные + причина",
+        check("серверы недоступны — метаданные + причина",
               any("W2200_76648_20261221_160530.png" in t
                   and "недоступен" in t for t in fake.sent)
               and not fake.files, str(fake.sent)[:300])
     finally:
-        M._client = saved
+        M._clients_by_url.clear()
+        M._clients_by_url.update(saved)
 
-    M._client = None
+    # файла нет ни на одном сервере — «скрин не найден»
+    try:
+        M._clients_by_url.clear()
+        for s in servers:
+            c = M.MainPortalClient(s["url"], "7", "svc-pass")
+            f = _FakePortalSession()
+            f.miss_ids.add("555")
+            c.session, c.timeout = f, 5.0
+            M._clients_by_url[s["url"]] = c
+        _send("скрин 76648")
+        check("файла нет нигде — «Скрин не найден» в чате",
+              any("W2200_76648_20261221_160530.png" in t
+                  and "Скрин не найден" in t for t in fake.sent)
+              and not fake.files, str(fake.sent)[:400])
+    finally:
+        M._clients_by_url.clear()
+        M._clients_by_url.update(saved)
+
+    M.reset_client()
 
 
 # ==========================================================================
@@ -561,6 +734,7 @@ def main() -> None:
     test_parser()
     test_service()
     test_main_client()
+    test_main_client_servers()
     test_handlers()
     print()
     if _FAILS:

@@ -16,8 +16,11 @@ w2200Data.jsp на сервере Main):
   * ``machines`` — справочник машин (ID -> Type, читаемое имя установки).
 
 Команды бота читают таблицы напрямую из MySQL (как w2200Data.jsp) и
-работают БЕЗ пароля в чате. Сам PNG-файл лежит на диске сервера Main —
-картинку бот берёт у портала (main_client.py: w2200Shot.jsp?ID=..).
+работают БЕЗ пароля в чате. Сам PNG-файл лежит на диске сервера
+приложений Main — картинку бот ищет на ВСЕХ серверах из serverlist
+(Active=1, Online=1, тип Application) и берёт у того, у которого файл
+есть (main_client.py: w2200Shot.jsp?ID=..; нет нигде — «скрин не
+найден»).
 """
 from __future__ import annotations
 
@@ -428,8 +431,14 @@ def format_screens_list(res: dict) -> str:
     return "\n".join(lines)
 
 
-def format_screen_info(inst: dict, scr: dict) -> str:
-    """Метаданные последнего скриншота установки (подпись к картинке)."""
+def format_screen_info(inst: dict, scr: dict,
+                        server_note: Optional[str] = None) -> str:
+    """Метаданные последнего скриншота установки (подпись к картинке).
+
+    server_note — сервер-источник PNG (подпись вида 'MES1 (MES1:8080)'):
+    скриншот ищется на всех серверах приложений из serverlist, отдаёт
+    тот, у которого файл есть (main_client.fetch_screenshot).
+    """
     name = inst.get("serial") or inst.get("id")
     parts = [f"ID {inst.get('id')}"] if inst.get("id") else []
     if inst.get("ip"):
@@ -445,6 +454,8 @@ def format_screen_info(inst: dict, scr: dict) -> str:
              + (f" ({' · '.join(parts)})" if parts else ""),
              f"Файл: `{scr['file_name']}` · {_fmt_size(scr['size'])}"
              f" · получен {_fmt_when(scr['when'])}"]
+    if server_note:
+        lines.append(f"Сервер-источник: {server_note}")
     if flags:
         lines.append(f"⚠️ На экране: {', '.join(flags)}")
     return "\n".join(lines)

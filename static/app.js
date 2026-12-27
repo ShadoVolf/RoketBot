@@ -699,7 +699,10 @@ const SETTINGS_SCHEMA = [
     ["DOCSWEB_COMMANDS_FILE", "Файл хранилища команд, пусто = data/docsweb_commands.json (DOCSWEB_COMMANDS_FILE)"],
   ]},
   { legend: "Установки W2200: состояние и скриншоты", fields: [
-    ["MAIN_BASE_URL", "Адрес портала Main для PNG-скринов, пусто = только метаданные (MAIN_BASE_URL)"],
+    ["MAIN_SERVERLIST_TABLE", "Таблица адресов серверов приложений из БД (MAIN_SERVERLIST_TABLE)"],
+    ["MAIN_SERVER_SCHEME", "Схема URL серверов: http/https (MAIN_SERVER_SCHEME)"],
+    ["MAIN_SERVERS_TIMEOUT", "Таймаут ОДНОГО сервера при переборе, сек (MAIN_SERVERS_TIMEOUT)"],
+    ["MAIN_BASE_URL", "Запасной адрес портала без serverlist, пусто = только метаданные (MAIN_BASE_URL)"],
     ["MAIN_LOGIN", "ID пользователя для входа, пусто = автовход из БД (MAIN_LOGIN)"],
     ["MAIN_PASSWORD", "Пароль пользователя портала (MAIN_PASSWORD)", "secret"],
     ["MAIN_AUTOLOGIN", "Автовход учёткой из БД true/false (MAIN_AUTOLOGIN)"],

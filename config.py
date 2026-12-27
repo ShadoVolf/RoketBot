@@ -272,17 +272,23 @@ class Settings:
     w2200_status_limit: int = _get_int("W2200_STATUS_LIMIT", 600)
     w2200_screens_limit: int = _get_int("W2200_SCREENS_LIMIT", 60)
 
-    # --- Main: портал (получение PNG-скриншотов) -------------------------------
-    # Скриншот лежит на диске сервера Main и отдаётся порталом
-    # (w2200Shot.jsp?ID=..), страница требует входа. Бот входит сам:
+    # --- Main: серверы приложений (получение PNG-скриншотов) ------------------
+    # Скриншот лежит на диске сервера приложений Main и отдаётся порталом
+    # (w2200Shot.jsp?ID=..), страница требует входа. АДРЕСА СЕРВЕРОВ
+    # БЕРУТСЯ ИЗ ТАБЛИЦЫ serverlist БД БОТА АВТОМАТИЧЕСКИ: тип Application
+    # (в таблице пишется 'Aplication'), Active=1 И Online=1 — как
+    # Servers.listServers("Aplication") на портале Main; PNG ищется на ВСЕХ
+    # серверах по очереди, отдаёт тот, у которого файл есть.
+    # MAIN_BASE_URL — запасной одиночный адрес, если таблицы serverlist
+    # нет (или она пуста). Бот входит сам:
     #   1) сервисная учётка MAIN_LOGIN/MAIN_PASSWORD из .env (Login — ID
     #      пользователя из таблицы «пользователи», как в форме входа);
     #   2) пусто — АВТОВХОД: учётка берётся из таблицы «пользователи»
     #      напрямую (ID+Password, доступ с AccessLevel <= 10) — тот же
     #      приём, что автовход web-интерфейсов psiInstallations.jsp.
     # Пароль в чат вводить НЕ нужно (MAIN_AUTOLOGIN=false отключает п.2).
-    # MAIN_BASE_URL пуст -> команда «скрин» показывает метаданные из БД
-    # без PNG-картинки (и подсказку, что задать в .env).
+    # Ни serverlist, ни MAIN_BASE_URL -> команда «скрин» показывает
+    # метаданные из БД без PNG-картинки.
     main_base_url: str = _get("MAIN_BASE_URL")
     main_login: str = _get("MAIN_LOGIN")
     main_password: str = _get("MAIN_PASSWORD")
@@ -292,6 +298,16 @@ class Settings:
     main_verify_ssl: bool = _get("MAIN_VERIFY_SSL", "true").lower() not in (
         "0", "false", "no", "off")
     main_ca_bundle: str = _get("MAIN_CA_BUNDLE")
+    # Таблица адресов серверов приложений (serverlist в дампе БД; в коде
+    # Main используется написание ServerList — при ошибке читаются оба)
+    main_serverlist_table: str = _get_table("MAIN_SERVERLIST_TABLE",
+                                           "serverlist")
+    # схема URL для серверов из serverlist (портал за HTTPS-прокси — https)
+    main_server_scheme: str = _get("MAIN_SERVER_SCHEME", "http").strip() \
+        or "http"
+    # таймаут запроса к ОДНОМУ серверу при переборе (зависший сервер не
+    # должен задерживать проверку остальных; MAIN_TIMEOUT — одиночный адрес)
+    main_servers_timeout: float = _get_float("MAIN_SERVERS_TIMEOUT", 10.0)
 
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат

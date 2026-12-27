@@ -106,6 +106,7 @@ SETTING_KEYS = (
     # состояние установок W2200 и скриншоты (w2200_service/main_client)
     "MAIN_BASE_URL", "MAIN_LOGIN", "MAIN_PASSWORD", "MAIN_AUTOLOGIN",
     "MAIN_TIMEOUT", "MAIN_VERIFY_SSL", "MAIN_CA_BUNDLE",
+    "MAIN_SERVERLIST_TABLE", "MAIN_SERVER_SCHEME", "MAIN_SERVERS_TIMEOUT",
     "DB_W2200_STATUS_TABLE", "DB_W2200_SCREENS_TABLE",
     "DB_PROGRAM_OPTIONS_TABLE", "DB_MACHINES_TABLE",
     "W2200_FRESH_MINUTES", "W2200_STATUS_LIMIT", "W2200_SCREENS_LIMIT",
@@ -204,9 +205,11 @@ ENV_DEFAULTS: dict[str, str] = {
     "DOCSWEB_REV_LIMIT": "20",
     "DOCSWEB_PDF_CHARS_MIN": "1200",
     # --- установки W2200: состояние и скриншоты (w2200_service/main_client) --
-    # Портал Main для PNG-скриншотов: пусто = только метаданные из БД.
-    # MAIN_LOGIN — ID пользователя из таблицы «пользователи» (как в форме
-    # входа портала); пусто = автовход учёткой из БД (MAIN_AUTOLOGIN=true).
+    # Серверы приложений для PNG-скриншотов читаются из таблицы serverlist
+    # БД (тип Application, Active=1, Online=1); MAIN_BASE_URL — запасной
+    # адрес, если таблицы нет. MAIN_LOGIN — ID пользователя из таблицы
+    # «пользователи» (как в форме входа портала); пусто = автовход учёткой
+    # из БД (MAIN_AUTOLOGIN=true).
     "MAIN_BASE_URL": "",
     "MAIN_LOGIN": "",
     "MAIN_PASSWORD": "",
@@ -214,6 +217,9 @@ ENV_DEFAULTS: dict[str, str] = {
     "MAIN_TIMEOUT": "30",
     "MAIN_VERIFY_SSL": "true",
     "MAIN_CA_BUNDLE": "",
+    "MAIN_SERVERLIST_TABLE": "serverlist",
+    "MAIN_SERVER_SCHEME": "http",
+    "MAIN_SERVERS_TIMEOUT": "10",
     "DB_W2200_STATUS_TABLE": "w2200_status",
     "DB_W2200_SCREENS_TABLE": "w2200_screens",
     "DB_PROGRAM_OPTIONS_TABLE": "Program_Options_ID",

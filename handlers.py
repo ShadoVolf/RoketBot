@@ -732,7 +732,8 @@ class CommandHandler:
         """Состояние установок ПСИ (w2200_status) и скриншоты (w2200_screens).
 
         Команды работают без пароля: состояние читается из MySQL напрямую,
-        PNG-скриншот бот забирает с портала Main сам (main_client.py).
+        PNG-скриншот бот забирает с серверов приложений Main сам
+        (main_client.py, адреса — из таблицы serverlist БД).
         """
         cmd = (params or {}).get("cmd") or "status"
         inst = (params or {}).get("inst")
@@ -754,33 +755,28 @@ class CommandHandler:
         self.client.send_long(room_id, w2200_service.format_status(res))
 
     def _w2200_screen(self, room_id: str, inst: Optional[str]) -> None:
-        """Последний скриншот установки: метаданные из БД + PNG в чат."""
+        """Последний скриншот установки: метаданные из БД + PNG в чат.
+
+        PNG ищется на ВСЕХ серверах приложений из serverlist (Active=1,
+        Online=1, тип Application): файл лежит на диске того сервера,
+        куда установка прислала скрин, — отдаёт сервер, у которого файл
+        есть (main_client.fetch_screenshot). Ни один сервер не отдал PNG
+        -> «Скрин не найден» с перечнем проверенных серверов.
+        """
         res = w2200_service.screen_for(inst or "")
         if res.get("error"):
             self.client.send_long(room_id, w2200_service.format_error(res))
             return
         installation, screen = res["installation"], res["screen"]
-        info = w2200_service.format_screen_info(installation, screen)
-        client = main_client.get_client()
-        if client is None:
-            hint = ("PNG-картинка не получена: не задан адрес портала Main — "
-                    "добавьте в .env MAIN_BASE_URL (и при необходимости "
-                    "MAIN_LOGIN/MAIN_PASSWORD); данные из БД выше.")
-            if not SETTINGS.main_base_url:
-                self.client.send_long(room_id, info + "\n[!] " + hint)
-            else:
-                self.client.send_long(
-                    room_id, info + "\n[!] PNG-картинка не получена: клиент "
-                    "портала не создан (проверьте MAIN_BASE_URL/MAIN_LOGIN "
-                    "в .env).")
-            return
         try:
-            png = client.get_screenshot(int(screen["id"]))
+            png, server = main_client.fetch_screenshot(int(screen["id"]))
         except MainPortalError as e:
             log.warning("Скриншот W2200 (строка ID %s): %s", screen["id"], e)
-            self.client.send_long(
-                room_id, info + f"\n[!] PNG-картинка не получена: {e}")
+            info = w2200_service.format_screen_info(installation, screen)
+            self.client.send_long(room_id, info + f"\n[!] {e}")
             return
+        info = w2200_service.format_screen_info(
+            installation, screen, server_note=main_client.server_label(server))
         path = self._save_w2200_png(png, installation, screen)
         if not path:
             self.client.send_long(
