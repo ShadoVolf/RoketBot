@@ -2,6 +2,9 @@
 
 Поддерживаемые формулировки:
   * «спецификация РК507-98.415М-220» / просто код спецификации сообщением
+  * «спецификация РК411» / «РК411» — имя или часть имени без частоты:
+    одна подходящая — сразу таблица, несколько — нумерованный выбор
+    спецификации (ответьте номером, «отмена» — сброс)
   * «спецификация pdf РК507-98.415М-220»      — то же + PDF в чат
   * «список спецификаций [текст]»
   * «температурные интервалы РК507-98.415М-220» — интервалы спецификации
@@ -206,11 +209,57 @@ def parse_numbers_input(body: str) -> list[str]:
     return out
 
 
+# МСК: «мск 26-6537» / «по мск 26-6537, 26-6597 и 26-6601» (одно или
+# несколько через запятую/точку с запятой/«и»; разделители в каждом МСК свои:
+# тире, точки, пробелы — вплоть до хвостовых «*» в psidata)
+_MSK_LIST_SPLIT_RE = re.compile(r"\b(?:мск|msk)\b", re.I)
+_MSK_TOKEN_RE = re.compile(
+    r"[A-Za-zА-Яа-яЁё0-9][\w\-.]*[A-Za-zА-Яа-яЁё0-9*]|"
+    r"[A-Za-zА-Яа-яЁё0-9]\*{0,4}",
+    re.I,
+)
+_MSK_STOPWORDS = frozenset((
+    "и", "по", "в", "на", "все", "всё", "с", "со", "для", "msk", "мск",
+))
+_MSK_KW_STOP = re.compile(r"\b(?:статистик\w*|протокол\w*|pdf|пдф|номер\w*|"
+                           r"замер\w*|за|тип\w*|id)\b", re.I)
+
+
+def _clean_msk_token(tok: str) -> str:
+    return tok.strip(" \t.,;:()[]{}'\"№#")
+
+
+def extract_msk_list(text: str) -> list[str]:
+    """Список МСК из запроса: «мск 26-6537, 26-6597» -> ['26-6537', '26-6597'].
+
+    Понимает перечисления через запятую, точку с запятой, «и», пробел.
+    Перечень обрывается на служебном слове (статистика/номера/за/...) или
+    известном параметре (Tmin, FL, Fr, ...); в самих МСК должна быть цифра.
+    Порядок сохраняется, дубликаты убираются.
+    """
+    out: list[str] = []
+    for m in _MSK_LIST_SPLIT_RE.finditer(text or ""):
+        rest = text[m.end():]
+        for chunk in re.split(r"[,;]|,?\s+и\s+|[ \t]+", rest):
+            chunk = _clean_msk_token(chunk)
+            if not chunk:
+                continue
+            if chunk.lower() in _MSK_STOPWORDS:
+                continue
+            if _MSK_KW_STOP.fullmatch(chunk) or _STAT_KNOWN_RE.fullmatch(chunk):
+                break               # служебное слово / параметр — конец перечня
+            mm = _MSK_TOKEN_RE.match(chunk)
+            if not mm or not any(ch.isdigit() for ch in mm.group(0)):
+                break               # не похож на МСК — конец перечня
+            tok = _clean_msk_token(mm.group(0))
+            if tok and tok not in out:
+                out.append(tok)
+    return out
+
+
 def _extract_msk(text: str) -> Optional[str]:
-    m = _MSK_RE.search(text)
-    if not m:
-        return None
-    return m.group(1).strip() or None
+    msks = extract_msk_list(text)
+    return msks[0] if msks else None
 
 
 def _extract_protocol_id(text: str) -> Optional[int]:
@@ -412,11 +461,31 @@ def _bare_spec_query(t: str) -> str:
     return s.strip(" \t:;,…")
 
 
+def _strip_pdf_words(s: str) -> str:
+    """Убрать ключевые слова PDF/печати из остатка запроса спецификации
+    («спецификация пдф РК411» -> «РК411»); знаки в середине кода не трогаем."""
+    return _PDF_KW_RE.sub(" ", s or "").strip(" \t:№#«»\"'.,;!?…")
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
     t = text.strip()
     low = t.lower()
+
+    # --- режим SQL-сервера (Sql-web-client): префикс «sql …» ----------------
+    # Проверяется первым: команды режима имеют строгий синтаксис и не должны
+    # попадать в LLM-фолбэк (безопасность: SQL не гоняем через модель).
+    sqlweb = parse_sqlweb(t)
+    if sqlweb is not None:
+        return sqlweb
+
+    # --- режим документации (Documentation_Editor): префикс «док …» --------
+    # Сразу после SQL-режима: тот же принцип — строгий синтаксис, не гоняем
+    # через LLM-фолбэк.
+    docsweb = parse_docsweb(t)
+    if docsweb is not None:
+        return docsweb
 
     if _HELP_RE.match(low):
         return {"intent": "help", "params": {}}
@@ -428,17 +497,41 @@ def parse(text: str) -> Optional[dict]:
     if _STAT_KW_RE.search(low):
         period, t2 = _extract_period(t)
         rtype, t2 = _extract_stat_type(t2)
-        msk = _extract_msk(t2)
+        msks = extract_msk_list(t2)
+        msk = msks[0] if msks else None
         pid = _extract_protocol_id(t2)
         mid = _ANY_ID_RE.search(t2)
         numbers = _extract_numbers(_strip_msk_and_protocol(t2), pid)
-        if msk is None and rtype is None:
+        if msks:
+            # хвостовые МСК из перечня не должны попадать в номера резонаторов:
+            # «26-6597» ловим и как «6597» (без префикса) — парсер номеров
+            # откусывает цифровые группы у МСК с разделителями
+            msk_cf = set()
+            for m in msks:
+                msk_cf.add(m.casefold())
+                for part in re.split(r"[^0-9A-Za-zА-Яа-яЁё]+", m):
+                    if len(part) >= 2:
+                        msk_cf.add(part.casefold())
+            numbers = [n for n in (numbers or []) if n.casefold() not in msk_cf]
+        if not msks and rtype is None:
             # «статистика по спецификации РК507-…» — агрегат по всем МСК
             numbers = [n for n in (numbers or []) if not n.isdigit()] or None
         fields = _extract_stat_fields(t2)
+        # режим объединения при нескольких МСК: «общая»/«сводная»/«одна» vs
+        # «раздельно»/«отдельно»/«по каждому мск» (только для перечня МСК)
+        mode = None
+        if msks and len(msks) > 1:
+            if re.search(r"\b(?:общая|общую|общие|сводн\w+|одна|одной|"
+                         r"объедин[её]нн\w+|вместе|вс[её] вместе)\b", t2, re.I):
+                mode = "combined"
+            elif re.search(r"\b(?:раздельн\w+|отдельн\w+|по каждому|"
+                          r"кажд\w+ мск|по очереди)\b", t2, re.I):
+                mode = "split"
         return {"intent": "stat", "params": {
             "msk": msk,
-            "spc": code_val if msk is None and rtype is None
+            "msks": msks or None,
+            "mode": mode,
+            "spc": code_val if not msks and rtype is None
                    and not numbers else None,
             "numbers": numbers or None,
             "measure_id": int(mid.group(1)) if mid else None,
@@ -469,7 +562,9 @@ def parse(text: str) -> Optional[dict]:
     # --- спецификации ---------------------------------------------------
     if re.search(rf"{_SPEC_WORD}", low):
         if _SEARCH_SPEC_RE.search(t) or _SPEC_LIST_RE.search(t):
-            m = re.search(rf"{_SPEC_WORD}\w*\s*[:№]?\s*(.+)", t, re.I)
+            # после слова «спецификация(и)» обязателен пробел/двоеточие —
+            # иначе «список спецификаций» ловил в поиск хвост слова («й»)
+            m = re.search(rf"{_SPEC_WORD}\w*[\s:№]+\s*(.+)", t, re.I)
             rest = (m.group(1) or "").strip() if m else ""
             if rest and re.fullmatch(_BARE_CODE_PAT, rest, re.I):
                 # «список спецификаций РК546Н-100М» — это запрос конкретной
@@ -484,6 +579,16 @@ def parse(text: str) -> Optional[dict]:
         if code_val:
             return {"intent": "spec_show", "params": {
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
+        # «спецификация РК411» / «спецификация пдф РК411» — имя или часть
+        # имени без частоты (модель). После слова обязателен пробел/двоеточие,
+        # чтобы «спецификация» в конце строки не давала мусорный остаток.
+        # Неоднозначность разбирает сервис: при нескольких совпадениях бот
+        # покажет нумерованный выбор.
+        m = re.search(rf"{_SPEC_WORD}\w*[\s:№]+\s*(.+)", t, re.I)
+        rest = _strip_pdf_words((m.group(1) or "") if m else "")
+        if rest:
+            return {"intent": "spec_show", "params": {
+                "spc": rest, "pdf": bool(_PDF_KW_RE.search(low))}}
         return {"intent": "spec_list", "params": {"search": ""}}
 
     if code_val and re.fullmatch(_BARE_CODE_PAT, t.strip(), re.I):
@@ -495,9 +600,11 @@ def parse(text: str) -> Optional[dict]:
             return {"intent": "spec_show", "params": {
                 "spc": code_val, "pdf": bool(_PDF_KW_RE.search(low))}}
 
-    # модель без частоты («РК450», «РК546Н») — список спецификаций типа
+    # модель без частоты («РК450», «РК411», «РК546Н») — это часть имени
+    # спецификации: одна подходящая — сразу таблица, несколько —
+    # нумерованный выбор спецификации (спросит сервис спецификаций)
     if re.fullmatch(SPEC_MODEL_RE.pattern, t.strip(), re.I):
-        return {"intent": "spec_list", "params": {"search": t.strip()}}
+        return {"intent": "spec_show", "params": {"spc": t.strip()}}
 
     # --- протоколы --------------------------------------------------------
     if _PROTOCOL_KW_RE.search(low):
@@ -533,3 +640,763 @@ def parse(text: str) -> Optional[dict]:
                 "params": {"protokol_id": int(m.group(1))}}
 
     return None
+
+
+# ==========================================================================
+# Режим SQL-сервера (Sql-web-client): грамматика команд с префиксом «sql …».
+# Обработчик — handlers._do_sqlweb; права — sqlweb_service (роль
+# «Администратор» + пароль). Параметры интента sqlweb: {'cmd': str, ...}.
+# ==========================================================================
+
+_SQL_PREFIX_RE = re.compile(r"^(?:sql|скл)\s*$|^(?:sql|скл)\s+(.+)$", re.I | re.S)
+# первый токен команды (поддержка латиницы и кириллицы)
+_SQL_CMD_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]+)\s*(.*)$", re.S)
+_SQL_NUM_RE = re.compile(r"^\s*(\d{1,3})\s+(.+)$", re.S)
+# именованные сегменты в «sql строки» / «sql таблицы»
+_SQL_PAGE_RE = re.compile(r"\b(?:стр|страниц\w*|page)\s+(\d{1,4})\b", re.I)
+_SQL_SEARCH_RE = re.compile(r"\b(?:искать|поиск|search|содержит)\s+(.+)$",
+                            re.I | re.S)
+_SQL_SORT_RE = re.compile(
+    r"\b(?:сорт|сортировк\w*|sort)\s+([^\s:]+)(?::\s*(asc|desc|возр\w*|убыв\w*))?",
+    re.I)
+_SQL_DB_RE = re.compile(r"\b(?:база|баз[аыу]|бд|database|db)\s+(\S+)", re.I)
+
+_SQLWEB_DIRECTION = {"desc": "desc", "убыв": "desc", "asc": "asc", "возр": "asc"}
+
+# слово команды -> каноническое имя cmd
+_SQLWEB_CMDS = {
+    "help": "help", "справка": "help", "команды": "help", "?": "help",
+    "вход": "login", "войти": "login", "login": "login", "log": "login",
+    "выход": "logout", "выйти": "logout", "logout": "logout", "exit": "logout",
+    "кто": "who", "who": "who", "whoami": "who",
+    "сервер": "server", "статус": "server", "server": "server",
+    "health": "server", "healthcheck": "server",
+    "подключения": "connections", "подключение": "connections",
+    "connections": "connections", "коннекты": "connections",
+    "базы": "databases", "бд": "databases", "databases": "databases",
+    "таблицы": "tables", "таблиц": "tables", "tables": "tables",
+    "структура": "structure", "столбцы": "structure", "колонки": "structure",
+    "structure": "structure", "ddl": "structure",
+    "строки": "rows", "данные": "rows", "rows": "rows", "data": "rows",
+    "далее": "next", "вперёд": "next", "вперед": "next", "next": "next",
+    "назад": "prev", "back": "prev", "prev": "prev",
+    "найти": "search", "find": "search", "search": "search",
+    "запрос": "query", "query": "query", "select": "query",
+    "скрипт": "script", "script": "script",
+    "добавить": "insert", "вставить": "insert", "insert": "insert",
+    "add": "insert",
+    "изменить": "update", "обновить": "update", "update": "update",
+    "edit": "update",
+    "удалить": "delete", "delete": "delete", "del": "delete",
+    "опустошить": "truncate", "очистить": "truncate", "truncate": "truncate",
+    "экспорт": "export", "выгрузить": "export", "export": "export",
+    "ai": "nl_sql", "ии": "nl_sql", "llm": "nl_sql", "нл": "nl_sql",
+    "напиши": "nl_sql",
+    # сценарии: именованные SQL-шаблоны с параметрами
+    "сценарий": "scenario", "сценарии": "scenario", "сцен": "scenario",
+    "scenario": "scenario", "запросы": "scenario",
+    # графики по данным SELECT
+    "график": "chart", "построй": "chart", "chart": "chart",
+    "plot": "chart",
+    "гистограмма": "chart_hist", "гистаграмма": "chart_hist",
+    "hist": "chart_hist", "histogram": "chart_hist",
+    "плотность": "chart_density", "kde": "chart_density",
+    "density": "chart_density", "распределение": "chart_density",
+    # статистика по данным SELECT
+    "статистика": "chart_stats", "stats": "chart_stats",
+}
+
+
+def mask_password(text: str) -> str:
+    """Спрятать пароль из «sql вход <логин> <пароль>» (логи, телеметрия).
+
+    Пароль — весь остаток строки (может содержать пробелы). Команды без
+    пароля и любой другой текст возвращаются без изменений.
+    """
+    if not text:
+        return text
+    m = re.search(
+        r"""(?i)\b(?:sql|скл)\s+(?:вход|войти|login|log)\s+"""
+        r"""("(?:[^"]*)"|'(?:[^']*)'|\S+)\s+(.+)$""",
+        text)
+    if not m:
+        return text
+    return text[:m.start(2)] + "***"
+
+
+def _sqlweb_table_token(rest: str) -> tuple[str, str]:
+    """Первый токен-имя таблицы: («имя», остаток) или ("", rest)."""
+    m = re.match(r"^\s*([^\s;,]+)\s*(.*)$", rest, re.S)
+    if not m:
+        return "", rest
+    return m.group(1), m.group(2)
+
+
+def _sqlweb_sort(rest: str) -> tuple[Optional[list[dict]], str]:
+    """`сорт колонка:desc` -> ([{'column': …, 'direction': …}], остаток)."""
+    m = _SQL_SORT_RE.search(rest)
+    if not m:
+        return None, rest
+    direction = _SQLWEB_DIRECTION.get(
+        (m.group(2) or "asc").lower()[:4], "asc")
+    spec = [{"column": m.group(1).strip("`\"'"),
+             "direction": direction}]
+    cleaned = rest[:m.start()] + " " + rest[m.end():]
+    return spec, cleaned.strip()
+
+
+# --- сценарии: грамматика ---------------------------------------------
+# `sql сценарий создать <имя> <SQL>` / `sql сценарий удалить <имя>` /
+# `sql сценарий показать <имя>` / `sql сценарии` / `sql сценарий <имя> [значения]`
+_SCENARIO_CREATE_RE = re.compile(
+    r"^(?:создать|сохранить|create|new|add|обновить|update)\s+(.+)$",
+    re.I | re.S)
+_SCENARIO_DEL_RE = re.compile(
+    r"^(?:удалить|delete|del|rm)\s+(.+)$", re.I | re.S)
+_SCENARIO_SHOW_RE = re.compile(
+    r"^(?:показать|покажи|смотреть|show|info)\s+(.+)$", re.I | re.S)
+_SCENARIO_RUN_RE = re.compile(
+    r"^(?:запустить|запуск|выполнить|run|exec)\s+(.+)$", re.I | re.S)
+
+
+def _parse_sqlweb_scenario(body: str) -> dict:
+    """Разбор `sql сценарий …` (cmd=scenario).
+
+    Подкоманды: создать/удалить/показать/запустить; пустое тело или
+    «список» — список сценариев; иначе первый токен — имя сценария,
+    остаток — значения его параметров.
+    """
+    body = (body or "").strip()
+    if not body or body.lower() in ("список", "list"):
+        return {"intent": "sqlweb", "params": {"cmd": "scenario_list"}}
+
+    m = _SCENARIO_CREATE_RE.match(body)
+    if m:
+        name, sql = _sqlweb_table_token(m.group(1))
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_create", "name": name,
+            "sql": (sql or "").strip()}}
+
+    m = _SCENARIO_DEL_RE.match(body)
+    if m:
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_delete", "name": m.group(1).strip()}}
+
+    m = _SCENARIO_SHOW_RE.match(body)
+    if m:
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_show", "name": m.group(1).strip()}}
+
+    m = _SCENARIO_RUN_RE.match(body)
+    if m:
+        name, args = _sqlweb_table_token(m.group(1))
+        return {"intent": "sqlweb", "params": {
+            "cmd": "scenario_run", "name": name, "args": args.strip()}}
+
+    # `sql сценарий <имя> [значения…]` — запуск сохранённого сценария
+    name, args = _sqlweb_table_token(body)
+    return {"intent": "sqlweb", "params": {
+        "cmd": "scenario_run", "name": name, "args": args.strip()}}
+
+
+# --- графики/статистика: грамматика ------------------------------------
+# Общий вид:
+#   sql график [N] [сценарий <имя> [значения…] | <SQL>] [x <колонка>] [y <колонка>] [база <имя>]
+#   sql гистограмма … [корзин <n>]
+#   sql плотность …
+#   sql статистика … [по <колонке>]
+_CHART_SCEN_RE = re.compile(
+    r"\b(?:сценарий|сценария|сценарием|scenario)\s+([^\s;,]+)", re.I)
+_CHART_X_RE = re.compile(
+    r"(?:^|\s)(?:x|х|по\s+оси\s+x)\s*[=:]\s*(\S+)", re.I)
+_CHART_Y_RE = re.compile(
+    r"(?:^|\s)(?:y|у|по\s+оси\s+y)\s*[=:]\s*(\S+)", re.I)
+_CHART_COL_RE = re.compile(r"\b(?:по|колонк\w*|column|col)\s+([^\s;,]+)",
+                           re.I)
+_CHART_BINS_RE = re.compile(
+    r"\b(?:корзин|бинов|bins|bin)\s*[=: ]\s*(\d{1,3})", re.I)
+_CHART_DB_RE = re.compile(r"\b(?:база|бд|database|db)\s+(\S+)", re.I)
+
+
+def _parse_sqlweb_chart(cmd: str, body: str) -> dict:
+    """Разбор `sql график|гистограмма|плотность|статистика …`."""
+    p: dict = {"cmd": cmd}
+    body = (body or "").strip()
+
+    # номер подключения в начале: «sql график 1 SELECT …» / «… 1 сценарий x»
+    nm = _SQL_NUM_RE.match(body)
+    if nm:
+        p["num"] = int(nm.group(1))
+        body = nm.group(2)
+
+    # база данных
+    dm = _CHART_DB_RE.search(body)
+    if dm:
+        p["database"] = dm.group(1).strip("`\"'")
+        body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+
+    # параметры-колонки
+    if cmd == "chart":
+        xm = _CHART_X_RE.search(body)
+        if xm:
+            p["x"] = xm.group(1).strip("`\"'")
+            body = (body[:xm.start()] + " " + body[xm.end():]).strip()
+        ym = _CHART_Y_RE.search(body)
+        if ym:
+            p["y"] = ym.group(1).strip("`\"'")
+            body = (body[:ym.start()] + " " + body[ym.end():]).strip()
+    if cmd in ("chart_hist", "chart_density"):
+        # «по <колонка>» = выбор колонки для гистограммы/плотности
+        ym = _CHART_Y_RE.search(body)
+        if ym:
+            p["y"] = ym.group(1).strip("`\"'")
+            body = (body[:ym.start()] + " " + body[ym.end():]).strip()
+        cm = _CHART_COL_RE.search(body)
+        if cm:
+            p.setdefault("y", cm.group(1).strip("`\"'"))
+            body = (body[:cm.start()] + " " + body[cm.end():]).strip()
+    if cmd == "chart_stats":
+        cm = _CHART_COL_RE.search(body)
+        if cm:
+            p["column"] = cm.group(1).strip("`\"'")
+            body = (body[:cm.start()] + " " + body[cm.end():]).strip()
+    if cmd == "chart_hist":
+        bm = _CHART_BINS_RE.search(body)
+        if bm:
+            p["bins"] = int(bm.group(1))
+            body = (body[:bm.start()] + " " + body[bm.end():]).strip()
+
+    # сценарий-источник данных
+    sm = _CHART_SCEN_RE.search(body)
+    if sm:
+        p["scenario"] = sm.group(1).strip("`\"'")
+        after = body[sm.end():].strip()
+        if after:
+            p["args"] = after
+        body = (body[:sm.start()]).strip()
+
+    body = body.strip()
+    if not p.get("scenario"):
+        # остальное — SQL (SELECT) или пусто (подсказка)
+        p["sql"] = body
+    elif body:
+        # текст между командой и «сценарий» — мусор; SQL со сценарием
+        # одновременно не задаём
+        p.pop("sql", None)
+    return {"intent": "sqlweb", "params": p}
+
+
+def parse_sqlweb(text: str) -> Optional[dict]:
+    """Команды режима SQL-сервера (префикс «sql …») -> intent 'sqlweb'.
+
+    Возвращает None, если сообщение не начинается с «sql»/«скл» — тогда
+    parse() разбирает его как обычную команду бота.
+    """
+    if not text:
+        return None
+    m = _SQL_PREFIX_RE.match(text.strip())
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+    cm = _SQL_CMD_RE.match(rest)
+    if not cm:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+    word = cm.group(1).lower()
+    body = (cm.group(2) or "").strip()
+
+    # неопознанное слово — справка (LLM-фолбэк для SQL-режима не применяется)
+    cmd = _SQLWEB_CMDS.get(word)
+    if cmd is None:
+        return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+    p: dict = {"cmd": cmd}
+
+    if cmd in ("help", "logout", "who", "server", "connections"):
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "nl_sql":
+        # `sql ai <фраза>` — LLM сама пишет SQL по описанию (см.
+        # sqlweb_service.op_ai_sql). Разбирается ДО номера подключения:
+        # фраза может начинаться с числа («10 последних строк …»).
+        p["phrase"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    # --- сценарии: `sql сценарий создать|удалить|показать|<имя> [параметры]`
+    if cmd == "scenario":
+        return _parse_sqlweb_scenario(body)
+
+    # --- графики/гистограммы/плотность/статистика: разбор ДО номера,
+    # потому что SQL или имя сценария может начинаться с цифры
+    if cmd in ("chart", "chart_hist", "chart_density", "chart_stats"):
+        return _parse_sqlweb_chart(cmd, body)
+
+    if cmd == "login":
+        # Логин в кавычках может содержать пробелы; пароль — остаток строки
+        # и тоже может содержать пробелы.
+        quoted = re.match(r"""^(['"])(.+?)\1(?:\s+(.+))?$""", body, re.S)
+        if quoted:
+            p["login"] = quoted.group(2).strip()
+            p["password"] = (quoted.group(3) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            p["login"] = mm.group(1) if mm else ""
+            p["password"] = (mm.group(2) or "").strip() if mm else ""
+        return {"intent": "sqlweb", "params": p}
+
+    # --- команды с опциональным номером подключения ------------------------
+    num: Optional[int] = None
+    if cmd not in ("next", "prev"):
+        nm = _SQL_NUM_RE.match(body)
+        if nm:
+            num = int(nm.group(1))
+            body = nm.group(2)
+        elif re.fullmatch(r"\d{1,3}", body.strip()):
+            # номер без остального текста: «sql таблицы 1» / «sql базы 2»
+            num = int(body.strip())
+            body = ""
+    if num is not None:
+        p["num"] = num
+
+    if cmd == "databases":
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "tables":
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        p["database"] = database
+        p["search"] = search
+        # остаётся голый текст без ключевых слов? — это тоже поиск по имени
+        if not search and body and not _SQL_DB_RE.search(body):
+            p["search"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "structure":
+        # `sql структура [N] <таблица> [база <имя>]`
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        table, _ = _sqlweb_table_token(body)
+        p["table"] = table
+        p["database"] = database
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("rows",):
+        sort, body = _sqlweb_sort(body)
+        dm = _SQL_DB_RE.search(body)
+        database = ""
+        if dm:
+            database = dm.group(1).strip("`\"'")
+            body = (body[:dm.start()] + " " + body[dm.end():]).strip()
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        pm = _SQL_PAGE_RE.search(body)
+        page = 1
+        if pm:
+            page = int(pm.group(1))
+            body = body[:pm.start()] + " " + body[pm.end():]
+        table, rest_tok = _sqlweb_table_token(body.strip())
+        p.update({"table": table, "page": page, "search": search,
+                  "sort": sort, "database": database})
+        if not table and rest_tok:
+            p["table"] = rest_tok.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("next", "prev"):
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "search":
+        table, tail = _sqlweb_table_token(body)
+        p.update({"table": table, "search": tail.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd in ("query", "script"):
+        p["sql"] = body.strip()
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "insert":
+        table, pairs = _sqlweb_table_token(body)
+        p.update({"table": table, "pairs": pairs.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "update":
+        table, tail = _sqlweb_table_token(body)
+        key, pairs = _sqlweb_table_token(tail)
+        p.update({"table": table, "key": key, "pairs": pairs.strip()})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "delete":
+        # `sql удалить таблицу <имя>` — удаление ТАБЛИЦЫ (drop), иначе строки
+        first = body.split(None, 1)
+        if first and first[0].lower() in ("таблицу", "таблица", "table"):
+            tail = first[1] if len(first) > 1 else ""
+            nm = _SQL_NUM_RE.match(tail)
+            if nm:
+                p["num"] = int(nm.group(1))
+                tail = nm.group(2)
+            table, _ = _sqlweb_table_token(tail)
+            p["cmd"] = "drop"
+            p["table"] = table
+            return {"intent": "sqlweb", "params": p}
+        table, tail = _sqlweb_table_token(body)
+        key, _ = _sqlweb_table_token(tail)
+        p.update({"table": table, "key": key})
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "truncate":
+        table, _ = _sqlweb_table_token(body)
+        p["table"] = table
+        return {"intent": "sqlweb", "params": p}
+
+    if cmd == "export":
+        # `sql экспорт xlsx|csv [N] <таблица> [искать <текст>]`
+        mm = re.match(r"^(xlsx|csv|excel|xls)\s+(.*)$", body, re.I | re.S)
+        fmt = "xlsx"
+        if mm:
+            fmt = "csv" if mm.group(1).lower() == "csv" else "xlsx"
+            body = mm.group(2)
+            # номер подключения может идти после формата: «sql экспорт csv 1 …»
+            nm = _SQL_NUM_RE.match(body)
+            if nm and "num" not in p:
+                p["num"] = int(nm.group(1))
+                body = nm.group(2)
+            elif re.fullmatch(r"\d{1,3}", body.strip()) and "num" not in p:
+                p["num"] = int(body.strip())
+                body = ""
+        sm = _SQL_SEARCH_RE.search(body)
+        search = ""
+        if sm:
+            search = sm.group(1).strip()
+            body = body[:sm.start()]
+        table, _ = _sqlweb_table_token(body.strip())
+        p.update({"fmt": fmt, "table": table, "search": search})
+        return {"intent": "sqlweb", "params": p}
+
+    return {"intent": "sqlweb", "params": {"cmd": "help"}}
+
+
+# ==========================================================================
+# Режим документации (Documentation_Editor): грамматика команд с префиксом
+# «док …». Обработчик — handlers._do_docsweb; права — docsweb_service (роль
+# «Администратор» + пароль). Параметры интента docsweb: {'cmd': str, ...}.
+# ==========================================================================
+
+# префикс «док» / «docs» / «документация» (в других командах бота слово
+# «док» не встречается, конфликтов нет)
+_DOCS_PREFIX_RE = re.compile(
+    r"^(?:док|docs?|документация)\s*$|^(?:док|docs?|документация)\s+(.+)$",
+    re.I | re.S)
+# первый токен команды
+_DOCS_CMD_RE = re.compile(r"^\s*([A-Za-zА-Яа-яЁё]+)\s*(.*)$", re.S)
+# вид документации: техническая/пользовательская/tech/user
+_DOCS_KIND_TECH_RE = re.compile(r"\b(?:техническ\w*|tech)\b", re.I)
+_DOCS_KIND_USER_RE = re.compile(r"\b(?:пользовательск\w*|user)\b", re.I)
+
+# слово команды -> каноническое имя cmd
+_DOCSWEB_CMDS = {
+    "help": "help", "справка": "help", "?": "help",
+    "вход": "login", "войти": "login", "login": "login",
+    "выход": "logout", "выйти": "logout", "logout": "logout",
+    "exit": "logout",
+    "кто": "who", "who": "who", "whoami": "who",
+    "сервер": "server", "статус": "server", "server": "server",
+    "health": "server", "healthcheck": "server",
+    "программы": "programs", "программ": "programs",
+    "программа": "programs", "programs": "programs",
+    "статьи": "docs", "статей": "docs", "docs": "docs",
+    "статья": "doc", "статью": "doc", "doc": "doc",
+    "поиск": "search", "найти": "search", "search": "search",
+    "ревизии": "revisions", "ревизия": "revision",
+    "revisions": "revisions",
+    "история": "history",
+    "экспорт": "export", "выгрузить": "export", "export": "export",
+    "создать": "create", "новая": "create", "create": "create",
+    "изменить": "update", "обновить": "update", "update": "update",
+    "edit": "update",
+    "удалить": "delete", "delete": "delete", "del": "delete",
+    "вернуть": "restore", "восстановить": "restore", "restore": "restore",
+    # сохранённые команды: `док команда…` / список `док команды`
+    "команда": "command", "command": "command",
+    "команды": "command_list",
+}
+
+
+def _docsweb_norm_kind(text: str) -> Optional[str]:
+    """«техническая»/«пользовательская» -> 'tech'/'user' (или None)."""
+    if _DOCS_KIND_TECH_RE.search(text or ""):
+        return "tech"
+    if _DOCS_KIND_USER_RE.search(text or ""):
+        return "user"
+    return None
+
+
+def mask_docsweb_password(text: str) -> str:
+    """Спрятать пароль из «док вход <логин> <пароль>» (логи, телеметрия).
+
+    Пароль — весь остаток строки (может содержать пробелы). Команды без
+    пароля и любой другой текст возвращаются без изменений.
+    """
+    if not text:
+        return text
+    m = re.search(
+        r"""(?i)\b(?:док|docs?|документация)\s+"""
+        r"""(?:вход|войти|login)\s+"""
+        r"""("(?:[^"]*)"|'(?:[^']*)'|«(?:[^»]*)»|\S+)\s+(.+)$""",
+        text)
+    if not m:
+        return text
+    return text[:m.start(2)] + "***"
+
+
+# подкоманды `док команда …`
+_DOCS_CMD_CREATE_RE = re.compile(
+    r"^(?:создать|сохранить|create|new|add|обновить|update)\s+(.+)$",
+    re.I | re.S)
+_DOCS_CMD_DEL_RE = re.compile(
+    r"^(?:удалить|delete|del|rm)\s+(.+)$", re.I | re.S)
+_DOCS_CMD_SHOW_RE = re.compile(
+    r"^(?:показать|покажи|смотреть|show|info)\s+(.+)$", re.I | re.S)
+
+
+def _parse_docsweb_command(body: str) -> dict:
+    """Разбор `док команда …` (cmd=command / command_list)."""
+    body = (body or "").strip()
+    if not body or body.lower() in ("список", "list"):
+        return {"intent": "docsweb", "params": {"cmd": "command_list"}}
+
+    m = _DOCS_CMD_CREATE_RE.match(body)
+    if m:
+        # имя — первый токен, остаток — тело команды (с $параметрами)
+        name, command = _sqlweb_table_token(m.group(1))
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_create", "name": name,
+            "command": (command or "").strip()}}
+
+    m = _DOCS_CMD_DEL_RE.match(body)
+    if m:
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_delete", "name": m.group(1).strip()}}
+
+    m = _DOCS_CMD_SHOW_RE.match(body)
+    if m:
+        return {"intent": "docsweb", "params": {
+            "cmd": "command_show", "name": m.group(1).strip()}}
+
+    # `док команда <имя> [значения…]` — запуск сохранённой команды
+    name, args = _sqlweb_table_token(body)
+    return {"intent": "docsweb", "params": {
+        "cmd": "command_run", "name": name, "args": args.strip()}}
+
+
+# пары «ключ=значение» для `док создать/изменить` («текст=…» — до конца
+# строки, может содержать пробелы)
+_DOCS_PAIR_TEXT_RE = re.compile(
+    r"\b(?:текст|text|содержимое|content)\s*[=:]\s*(.*)$", re.I | re.S)
+_DOCS_PAIR_KV_RE = re.compile(r"\b([A-Za-zА-Яа-яЁё_]+)\s*[=:]\s*"
+                              r"([^\s;]+)", re.I)
+
+
+def _docsweb_pairs(body: str) -> tuple[dict, str]:
+    """Пары «ключ=значение» из остатка: (dict, заголовок-текст до пар).
+
+    «текст=…»/«содержимое=…» — спец-пара: значение до конца строки
+    (текст статьи с пробелами). Остальные пары — одиночные токены.
+    """
+    text_val: Optional[str] = None
+    head = body
+    m = _DOCS_PAIR_TEXT_RE.search(body or "")
+    if m:
+        text_val = m.group(1).strip().strip('"\'')
+        head = body[:m.start()]
+    args: dict = {}
+    for pm in _DOCS_PAIR_KV_RE.finditer(head):
+        key = pm.group(1).lower()
+        val = pm.group(2).strip().strip('"\'')
+        args[key] = val
+    if text_val is not None:
+        args["content"] = text_val
+    return args, head.strip()
+
+
+def parse_docsweb(text: str) -> Optional[dict]:
+    """Команды режима документации (префикс «док …») -> intent 'docsweb'.
+
+    Возвращает None, если сообщение не начинается с «док»/«docs»/
+    «документация» — тогда parse() разбирает его как обычную команду бота.
+    """
+    if not text:
+        return None
+    m = _DOCS_PREFIX_RE.match(text.strip())
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+
+    cm = _DOCS_CMD_RE.match(rest)
+    if not cm:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+    word = cm.group(1).lower()
+    body = (cm.group(2) or "").strip()
+
+    cmd = _DOCSWEB_CMDS.get(word)
+    if cmd is None:
+        return {"intent": "docsweb", "params": {"cmd": "help"}}
+
+    p: dict = {"cmd": cmd}
+
+    if cmd in ("help", "logout", "who", "server"):
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "login":
+        # Логин в кавычках может содержать пробелы ("Ghjrjamtd Д.В.",
+        # «Ghjrjamtd Д.В.»); пароль — остаток строки и тоже может
+        # содержать пробелы (как в `sql вход`).
+        quoted = re.match(r"""^[«"']([^»"']+)[»"'](?:\s+(.+))?$""",
+                          body, re.S)
+        if quoted:
+            p["login"] = quoted.group(1).strip()
+            p["password"] = (quoted.group(2) or "").strip()
+        else:
+            mm = re.match(r"^(\S+)(?:\s+(.+))?$", body, re.S)
+            p["login"] = mm.group(1) if mm else ""
+            p["password"] = (mm.group(2) or "").strip() if mm else ""
+        return {"intent": "docsweb", "params": p}
+
+    # --- сохранённые команды: `док команда создать|удалить|показать|<имя>`
+    if cmd in ("command", "command_list"):
+        return _parse_docsweb_command(body)
+
+    if cmd == "programs":
+        # `док программы [ID|часть имени]`
+        p["search"] = body.strip()
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "docs":
+        # `док статьи [ID|имя программы] [вид]`
+        kind = _docsweb_norm_kind(body)
+        ref = body
+        if kind:
+            ref = (_DOCS_KIND_TECH_RE.sub(" ",
+                    _DOCS_KIND_USER_RE.sub(" ", ref))).strip()
+        p["program_ref"] = ref.strip()
+        p["kind"] = kind
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "doc":
+        # `док статья <ID>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "search":
+        # `док поиск <текст> [программа <ID|имя>] [вид]`
+        kind = _docsweb_norm_kind(body)
+        if kind:
+            body = (_DOCS_KIND_TECH_RE.sub(" ",
+                    _DOCS_KIND_USER_RE.sub(" ", body))).strip()
+        program_ref = ""
+        pm = re.search(r"\b(?:программ\w*|program)\s*[=:]?\s*(\S+)", body,
+                       re.I)
+        if pm:
+            program_ref = pm.group(1)
+            body = (body[:pm.start()] + " " + body[pm.end():]).strip()
+        p.update({"q": body.strip(), "program_ref": program_ref,
+                  "kind": kind})
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "revisions":
+        # `док ревизии <ID статьи>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "revision":
+        # `док ревизия <ID>`
+        p["rev_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "history":
+        # `док история <ID|имя>` / `док история добавить <ID> <текст>`
+        first = body.split(None, 1)
+        if first and first[0].lower() in ("добавить", "добавь", "add"):
+            rest = first[1] if len(first) > 1 else ""
+            ref, text_val = _sqlweb_table_token(rest)
+            p["cmd"] = "history_add"
+            p["program_ref"] = ref
+            p["text"] = text_val.strip()
+            return {"intent": "docsweb", "params": p}
+        p["program_ref"] = body.strip()
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "export":
+        # `док экспорт статья <ID> <fmt>` /
+        # `док экспорт программа <ID|имя> <fmt> [вид]`
+        m2 = re.match(r"^(?:стать[юяи]|doc)\s+(\d+)\s+([A-Za-z]+)\s*(.*)$",
+                      body, re.I | re.S)
+        m3 = re.match(r"^(?:программ\w*|program)\s+(.+?)\s+([A-Za-z]+)\s*(.*)$",
+                      body, re.I | re.S)
+        if m2:
+            p["cmd"] = "export_doc"
+            p["doc_id"] = int(m2.group(1))
+            p["fmt"] = m2.group(2).lower()
+            kind = _docsweb_norm_kind(m2.group(3) or "")
+            if kind:
+                p["kind"] = kind
+        elif m3:
+            p["cmd"] = "export_program"
+            p["program_ref"] = m3.group(1).strip()
+            p["fmt"] = m3.group(2).lower()
+            kind = _docsweb_norm_kind(m3.group(3) or "")
+            if kind:
+                p["kind"] = kind
+        else:
+            return {"intent": "docsweb", "params": {
+                "cmd": "help",
+                "_hint": ("Формат: `док экспорт статья <ID> "
+                          "<docx|pdf|html>` или `док экспорт программа "
+                          "<ID|имя> <docx|pdf|html> [вид]`.")}}
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "create":
+        # `док создать <заголовок> [slug=…] [программа=ID] [вид=…]
+        #  [раздел=…] [порядок=n] [текст=…]`
+        title, pairs_body = _sqlweb_table_token(body)
+        args, _head = _docsweb_pairs(pairs_body)
+        p["title"] = title
+        p["args"] = args
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "update":
+        # `док изменить <ID> [текст=…] [заголовок=…] [раздел=…] [программа=ID]`
+        doc_id_tok, pairs_body = _sqlweb_table_token(body)
+        p["doc_id"] = int(doc_id_tok) if doc_id_tok.isdigit() else 0
+        args, _head = _docsweb_pairs(pairs_body)
+        p["args"] = args
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "delete":
+        # `док удалить <ID статьи>`
+        p["doc_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    if cmd == "restore":
+        # `док вернуть <ID ревизии>`
+        p["rev_id"] = int(body.strip() or 0) if body.strip().isdigit() else 0
+        return {"intent": "docsweb", "params": p}
+
+    return {"intent": "docsweb", "params": {"cmd": "help"}}
+

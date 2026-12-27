@@ -150,13 +150,19 @@ def spec_pdf(spec: dict, out_path: str) -> str:
         topMargin=12 * mm, bottomMargin=14 * mm,
         title=f"Спецификация {spec['spc']}")
 
-    story = _header_block(
-        head, f"Спецификация {spec['spc']}", [
-            ("Описание", spec.get("text") or ""),
-            ("Тип", spec.get("type") or ""),
-            ("Номинал", spec.get("nominal") or ""),
-            ("Температурный профиль", spec.get("profile") or ""),
-        ])
+    info = [
+        ("Описание", spec.get("text") or ""),
+        ("Тип", spec.get("type") or ""),
+        ("Номинал", spec.get("nominal") or ""),
+        ("Температурный профиль", spec.get("profile") or ""),
+    ]
+    # тип измерения (LoadType) и нагрузочная ёмкость Cl (Loadvalue), пФ
+    if spec.get("load_type_label"):
+        info.append(("Тип измерения", spec["load_type_label"]))
+    cl = spec.get("cl_value")
+    if cl is not None and cl > 0:
+        info.append(("Нагрузочная ёмкость, пФ", _fmt(cl, None)))
+    story = _header_block(head, f"Спецификация {spec['spc']}", info)
 
     data = [[Paragraph("<b>Параметр</b>", cell_b),
              Paragraph("<b>Описание</b>", cell_b),
@@ -171,7 +177,52 @@ def spec_pdf(spec: dict, out_path: str) -> str:
         ])
     t = Table(data, colWidths=[32 * mm, 80 * mm, 32 * mm, 24 * mm], repeatRows=1)
     t.setStyle(_table_style(len(data)))
-    story += [t, Spacer(1, 6 * mm), _footer_note(cell)]
+    story += [t]
+
+    # нормы нежелательных резонансов — если они есть в строке спецификации
+    spur = spec.get("spur_norms") or []
+    if spur:
+        data = [[Paragraph(f"<b>{h}</b>", cell_b) for h in (
+            "Полоса", "Частота, кГц — мин", "Частота, кГц — макс",
+            "Ослабление, дБ — мин", "Ослабление, дБ — макс",
+            "T начала, °C", "T конца, °C", "Ед. уровня")]]
+        for b in spur:
+            data.append([
+                Paragraph(str(b.get("band") or ""), cell),
+                Paragraph(_fmt(b.get("freq_min"), 2), cell),
+                Paragraph(_fmt(b.get("freq_max"), 2), cell),
+                Paragraph(_fmt(b.get("sup_min"), 1), cell),
+                Paragraph(_fmt(b.get("sup_max"), 1), cell),
+                Paragraph(_fmt(b.get("t_begin"), None), cell),
+                Paragraph(_fmt(b.get("t_end"), None), cell),
+                Paragraph(str(b.get("amp_unit") or ""), cell),
+            ])
+        t = Table(data, repeatRows=1,
+                  colWidths=[20 * mm, 25 * mm, 25 * mm, 29 * mm, 29 * mm,
+                             21 * mm, 21 * mm, 16 * mm])
+        t.setStyle(_table_style(len(data)))
+        story += [Spacer(1, 6 * mm), Paragraph("Нежелательные резонансы", head),
+                  Spacer(1, 2 * mm), t]
+
+    # нормы фазовых шумов — если они есть в строке спецификации
+    phase = spec.get("phase_noise") or []
+    if phase:
+        data = [[Paragraph(f"<b>{h}</b>", cell_b) for h in
+                 ("Норма", "Отстройка, Гц", "Min", "Max")]]
+        for g in phase:
+            data.append([
+                Paragraph(str(g.get("n") or ""), cell),
+                Paragraph(_fmt(g.get("offset"), None), cell),
+                Paragraph(_fmt(g.get("min"), None), cell),
+                Paragraph(_fmt(g.get("max"), None), cell),
+            ])
+        t = Table(data, repeatRows=1,
+                  colWidths=[40 * mm, 60 * mm, 43 * mm, 43 * mm])
+        t.setStyle(_table_style(len(data)))
+        story += [Spacer(1, 6 * mm), Paragraph("Фазовые шумы", head),
+                  Spacer(1, 2 * mm), t]
+
+    story += [Spacer(1, 6 * mm), _footer_note(cell)]
 
     doc.build(story)
     return out_path
@@ -649,6 +700,86 @@ def stats_pdf(res: dict, out_path: str) -> str:
     for note in res.get("notes") or []:
         story.append(Paragraph(str(note), cell))
     story += [Spacer(1, 4 * mm), _footer_note(cell)]
+    doc.build(story)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# PDF: полный результат SQL-запроса (SQL-режим, большие выборки)
+# ---------------------------------------------------------------------------
+_PDF_CELL_MAX = 400          # обрезка длинных значений в ячейке PDF
+
+
+def _esc(text: str) -> str:
+    """Экранирование HTML-разметки Paragraph (&, <, >)."""
+    return (str(text).replace("&", "&amp;")
+            .replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _pdf_cell(v) -> str:
+    """Значение ячейки PDF: строка с обрезкой слишком длинных значений."""
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return f"{v:g}"
+    s = str(v).replace("\r", " ").replace("\n", " ")
+    if len(s) > _PDF_CELL_MAX:
+        s = s[:_PDF_CELL_MAX - 1] + "…"
+    return s
+
+
+def query_pdf(res: dict, sql: str, conn_label: str, out_path: str) -> str:
+    """PDF с полным результатом SELECT (`sql запрос` / `sql ai`).
+
+    Ландшафт A4: реквизиты (SQL, подключение, строки, длительность) и таблица
+    со всеми строками и колонками (заголовок повторяется на каждой странице).
+    Все значения приходят из БД и попадают в PDF экранированными.
+    """
+    reg, bold = _register_fonts()
+    doc = SimpleDocTemplate(
+        out_path, pagesize=landscape(A4),
+        leftMargin=10 * mm, rightMargin=10 * mm,
+        topMargin=10 * mm, bottomMargin=12 * mm,
+        title="Результат SQL-запроса")
+    title, head, cell, cell_b = _styles()
+
+    info = [
+        ("Подключение", conn_label or "—"),
+        ("SQL", " ".join(str(sql or "").split())[:1200] or "—"),
+        ("Строк", str(res.get("row_count")
+                      or len(res.get("rows") or []))),
+        ("Выполнено", f"{res.get('duration_ms') or 0} мс, "
+                      f"{time.strftime('%d.%m.%Y %H:%M:%S')}"),
+    ]
+    if res.get("warning"):
+        info.append(("Внимание", str(res["warning"])))
+    story = _header_block(head, "Результат SQL-запроса", info)
+
+    cols = [str(c) for c in (res.get("columns") or [])]
+    rows = res.get("rows") or []
+    if rows and not cols:
+        # колонки не пришли от сервера — нумеруем сами
+        cols = [f"col{i + 1}" for i in range(len(rows[0]))]
+    if cols:
+        n = len(cols)
+        fs = 8 if n <= 10 else (7 if n <= 16 else 6)
+        cell_s = ParagraphStyle("QCell", parent=cell,
+                                fontSize=fs, leading=fs + 1.5)
+        cell_b_s = ParagraphStyle("QCellB", parent=cell_b,
+                                  fontSize=fs, leading=fs + 1.5)
+        col_w = max(doc.width / n, 12 * mm)
+        data = [[Paragraph(f"<b>{_esc(c)}</b>", cell_b_s) for c in cols]]
+        for row in rows:
+            vals = list(row) + [""] * (n - len(row)) if len(row) < n else list(row)
+            data.append([Paragraph(_esc(_pdf_cell(v)), cell_s) for v in vals])
+        t = Table(data, repeatRows=1, colWidths=[col_w] * n)
+        t.setStyle(_table_style(len(data)))
+        story += [t, Spacer(1, 4 * mm)]
+    else:
+        story.append(Paragraph("Запрос не вернул строк.", cell))
+    story += [Spacer(1, 2 * mm), _footer_note(cell)]
     doc.build(story)
     return out_path
 

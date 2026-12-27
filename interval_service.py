@@ -122,10 +122,15 @@ def _load_point_times(profile_name: str) -> Optional[dict[int, Optional[float]]]
     return out
 
 
-def get_intervals_for_spec(spc_query: str) -> dict:
-    """Интервалы, привязанные к спецификации (Profile + IntervalName)."""
+def get_intervals_for_spec(spc_query: str, auto_pick: bool = True) -> dict:
+    """Интервалы, привязанные к спецификации (Profile + IntervalName).
+
+    auto_pick=False: при неоднозначном поиске спецификации (часть имени
+    вроде «РК411») ошибка возвращается со списком кандидатов и флагом
+    'choose' — бот предложит оператору нумерованный выбор спецификации.
+    """
     import spec_service
-    spec = spec_service.get_spec(spc_query)
+    spec = spec_service.get_spec(spc_query, auto_pick=auto_pick)
     if spec.get("error"):
         return spec
 

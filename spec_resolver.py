@@ -7,6 +7,14 @@
 
 Отдельно важен случай «рк507-98.415м-220» (кириллица, запятая вместо точки)
 против «RK507-98.415M-220» в БД.
+
+Режим auto_pick:
+  * True  — прежнее поведение: при частичном совпадении единственный
+    «ближайший» вариант выбирается автоматически (неинтерактивные вызовы,
+    например ТЧХ по данным psidata);
+  * False — любое неоднозначное совпадение (часть имени вроде «РК411»,
+    несколько похожих имён) возвращает список кандидатов: оператору в чат
+    выводится нумерованный выбор «1. | 2. | 3. …» (handlers._consume_pending).
 """
 from __future__ import annotations
 
@@ -28,6 +36,12 @@ _CANON = str.maketrans({
 })
 
 
+# Максимум кандидатов в подсказке-«вариантах» сообщения об ошибке
+_MAX_CANDIDATES = 20
+# Максимум строк нумерованного выбора для оператора (auto_pick=False)
+_MAX_CANDIDATES_CHOICE = 50
+
+
 def _clean(s: str) -> str:
     s = (s or "").strip().lower().replace("ё", "е")
     s = s.translate(_CANON)
@@ -42,12 +56,20 @@ def _keys(name: str) -> set[str]:
     return {base, base.translate(_TRANSLIT)}
 
 
-def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
+def resolve_spec_name(query: str | None, all_names: Iterable[str],
+                      auto_pick: bool = True) -> dict:
     """Найти каноническое имя спецификации.
+
+    auto_pick=True: при нескольких «близких» частичных совпадениях
+    автоматически выбирается единственный ближайший вариант (старое
+    поведение для неинтерактивных вызовов).
+    auto_pick=False: неоднозначность всегда отдаётся оператору — возвращается
+    полный список кандидатов для нумерованного выбора в чате.
 
     Возвращает:
       {'spc': str, 'matched': 'exact'|'partial'}          — однозначно
-      {'spc': None, 'candidates': [...], 'error': str}    — нет/неоднозначно
+      {'spc': None, 'candidates': [...], 'error': str,    — нет/неоднозначно
+       'total': int, 'truncated': bool}
     """
     q = (query or "").strip()
     if not q:
@@ -60,6 +82,8 @@ def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
     names = [n.strip() for n in all_names if n and str(n).strip()]
     if not names:
         return {"spc": q, "candidates": [], "note": "Справочник спецификаций пуст, используем как есть"}
+
+    cap = _MAX_CANDIDATES if auto_pick else _MAX_CANDIDATES_CHOICE
 
     def nkeys(n: str) -> set[str]:
         return _keys(n)
@@ -74,9 +98,11 @@ def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
                 return {"spc": n, "matched": "exact", "query": q}
         return {
             "spc": None,
-            "candidates": exact[:20],
+            "candidates": exact[:cap],
+            "total": len(exact),
+            "truncated": len(exact) > cap,
             "error": f"Несколько спецификаций совпадают с {q!r}",
-            "hint": "Уточните имя: " + ", ".join(exact[:5]),
+            "hint": "Уточните имя или укажите номер из списка",
         }
 
     # 2) подстрока по любому ключу
@@ -91,6 +117,17 @@ def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
     if len(partial) == 1:
         return {"spc": partial[0], "matched": "partial", "query": q}
     if len(partial) > 1:
+        if not auto_pick:
+            # Неоднозначно (например «РК411» — модель с десятками спецификаций):
+            # никаких автоподстановок, оператор сам выбирает номер из списка.
+            return {
+                "spc": None,
+                "candidates": partial[:cap],
+                "total": len(partial),
+                "truncated": len(partial) > cap,
+                "error": f"Несколько спецификаций похожи на {q!r}",
+                "hint": "Укажите номер спецификации из списка или «отмена»",
+            }
         best = partial[0]
         best_dist = min(abs(len(a) - len(b)) for a in nkeys(best) for b in q_keys)
         close = [
@@ -102,7 +139,9 @@ def resolve_spec_name(query: str | None, all_names: Iterable[str]) -> dict:
             return {"spc": close[0], "matched": "partial", "query": q}
         return {
             "spc": None,
-            "candidates": partial[:20],
+            "candidates": partial[:cap],
+            "total": len(partial),
+            "truncated": len(partial) > cap,
             "error": f"Несколько спецификаций похожи на {q!r}",
             "hint": "Уточните: " + ", ".join(partial[:8]),
         }

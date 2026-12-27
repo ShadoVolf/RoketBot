@@ -331,3 +331,113 @@ def authenticate(username: str, password: str) -> dict:
                             "фолбэк на пароль из .env", e)
                 return _authenticate_env(username, password, notice=str(e))
     return _authenticate_env(username, password)
+
+
+# ------------------------------------------------- вход в SQL-режим бота
+def _authenticate_admin_db(engine, username: str, password: str) -> dict:
+    """Проверка по таблице пользователей: подходит ТОЛЬКО роль «Администратор».
+
+    В отличие от _authenticate_db право Rocket_Chat_Bot не принимается.
+    Схема аутентификации не готова -> AuthUnavailable (фолбэк на .env).
+    """
+    env = _auth_env()
+    with engine.connect() as conn:
+        users_table = env["users_table"]
+        columns = _table_columns(conn, users_table)
+        if not columns and users_table.lower() != "users":
+            users_table = "users"
+            columns = _table_columns(conn, users_table)
+        if not columns:
+            raise AuthUnavailable(
+                f"Таблица пользователей {env['users_table']!r} не найдена в БД")
+        login_col = _pick_column(columns, env["col_login"], _LOGIN_CANDIDATES)
+        password_col = _pick_column(columns, env["col_password"],
+                                    _PASSWORD_CANDIDATES)
+        role_col = _pick_column(columns, env["col_role"], _ROLE_CANDIDATES)
+        if not login_col or not password_col:
+            raise AuthUnavailable(
+                f"В таблице {users_table!r} не найдены колонки логина/пароля "
+                "(задайте DB_AUTH_COL_LOGIN / DB_AUTH_COL_PASSWORD в .env)")
+        row = conn.execute(
+            text(f"SELECT * FROM `{users_table}` "
+                 f"WHERE `{login_col}` = :login LIMIT 1"),
+            {"login": username}).mappings().first()
+        if row is None or not _verify_password(str(row[password_col] or ""),
+                                               password):
+            return {"ok": False, "error": "Неверный логин или пароль"}
+        if role_col is None:
+            raise AuthUnavailable(
+                f"В таблице {users_table!r} не найдена колонка роли "
+                "(задайте DB_AUTH_COL_ROLE в .env)")
+        role_id = row[role_col]
+        if role_id in (None, ""):
+            return {"ok": False,
+                    "error": "У пользователя не указана роль — доступ только "
+                             f"у роли «{env['admin_role']}»"}
+        role_name = _resolve_role_name(conn, env, role_id)
+        if (role_name
+                and role_name.lower() == env["admin_role"].strip().lower()):
+            return {"ok": True, "mode": "db", "username": username,
+                    "role": role_name}
+        return {"ok": False,
+                "error": "Режим SQL доступен только роли "
+                         f"«{env['admin_role']}», у вас: {role_name or role_id}"}
+
+
+def _authenticate_admin_env(username: str, password: str,
+                            notice: Optional[str] = None,
+                            env_key: str = "SQLWEB_ADMIN_PASSWORD") -> dict:
+    """Фолбэк без БД: общий пароль из .env (SQLWEB_ADMIN_PASSWORD для
+    SQL-режима, DOCSWEB_ADMIN_PASSWORD для режима документации)."""
+    expected = _get_env_value(env_key)
+    if not expected:
+        return {"ok": False,
+                "error": f"БД недоступна, а {env_key} в .env не задан — "
+                         "вход в режим невозможен"}
+    if notice:
+        log.info("Вход в закрытый режим по .env (%s)", notice)
+    if secrets.compare_digest(password.encode("utf-8"),
+                              expected.encode("utf-8")):
+        return {"ok": True, "mode": "env", "username": username or "admin",
+                "role": "Администратор (локальный доступ)"}
+    return {"ok": False,
+            "error": f"Неверный пароль (режим без БД: сравнение с "
+                     f"{env_key} из .env)"}
+
+
+def authenticate_admin(username: str, password: str,
+                         env_key: str = "SQLWEB_ADMIN_PASSWORD") -> dict:
+    """Вход в закрытый режим (SQL или документация) в чате.
+
+    Требования: пароль из таблицы пользователей MySQL (как у веб-консоли),
+    роль — только «Администратор» (users_roles_id.name). Право
+    Rocket_Chat_Bot НЕ принимается. Когда БД недоступна — общий пароль
+    из .env (env_key; без проверки логина).
+
+    env_key: SQLWEB_ADMIN_PASSWORD (режим SQL) или DOCSWEB_ADMIN_PASSWORD
+    (режим документации). Возвращает {'ok': True, 'mode': 'db'|'env',
+    'username', 'role'} или {'ok': False, 'error': ...}. Пароль
+    никуда не пишется.
+    """
+    username = (username or "").strip()[:128]
+    password = password or ""
+    if not username or not password:
+        return {"ok": False,
+                "error": "Укажите логин и пароль: "
+                         "вход <логин> <пароль>"}
+    if SETTINGS.db_url.startswith("mysql"):
+        engine = db.get_engine()
+        if engine is not None:
+            try:
+                return _authenticate_admin_db(engine, username, password)
+            except AuthUnavailable as e:
+                log.warning("Закрытый режим: авторизация через БД недоступна "
+                            "(%s) — фолбэк на %s", e, env_key)
+                return _authenticate_admin_env(username, password,
+                                                notice=str(e), env_key=env_key)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Закрытый режим: ошибка авторизации через БД: %s — "
+                            "фолбэк на %s", e, env_key)
+                return _authenticate_admin_env(username, password,
+                                                notice=str(e), env_key=env_key)
+    return _authenticate_admin_env(username, password, env_key=env_key)
