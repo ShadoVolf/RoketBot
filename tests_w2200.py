@@ -15,10 +15,12 @@ HTTP-обмен с порталом Main имитирует FakeSession (вме�
     ошибка «таблицы нет» с подсказкой миграции Main;
   * main_client: адреса серверов из таблицы serverlist (Active=1,
     Online=1, тип Aplication), перебор ВСЕХ серверов для PNG (первый
-    без файла — берём у следующего), «Скрин не найден» при отсутствии
-    на всех, откат на MAIN_BASE_URL без serverlist, вход
-    POST /CheckUser, повторный вход после 401, PNG по w2200Shot.jsp,
-    404, автовход учёткой из таблицы «пользователи»;
+    без файла — берём у следующего), PNG НАПРЯМУЮ из корня сервера
+    (/W2200_screens/<имя>.png — статика БЕЗ входа), запасной путь
+    w2200Shot.jsp с входом POST /CheckUser (повторный вход после 401,
+    404, автовход учёткой из таблицы «пользователи»), «Скрин не
+    найден» при отсутствии на всех, откат на MAIN_BASE_URL без
+    serverlist;
   * handlers: полный цикл `w2200` и `скрин <№>` — PNG приходит в чат
     с сервером-источником, пароль из чата НЕ запрашивается.
 """
@@ -321,7 +323,9 @@ class _FakePortalSession:
 
     POST /CheckUser — вход (user=ID из «пользователи»);
     GET /w2200Data.jsp — 401 unauthorized без сессии (проверка входа);
-    GET /w2200Shot.jsp — PNG по ID строки w2200_screens.
+    GET /W2200_screens/<имя> — ститика из КОРНЯ сервера: БЕЗ входа
+    (как Tomcat DefaultServlet; файлы — в self.files);
+    GET /w2200Shot.jsp — PNG по ID строки w2200_screens (с входом).
     Пароль в вывод теста не печатается.
     """
 
@@ -329,6 +333,7 @@ class _FakePortalSession:
         self.logged_in = False
         self.calls: list[tuple] = []
         self.miss_ids: set[str] = set()
+        self.files: dict[str, bytes] = {}     # ститика в корне сервера
         self.png = b"\x89PNG\r\n\x1a\n-fake-w2200-screenshot-"
 
     def post(self, url, data=None, timeout=None, allow_redirects=True, **kw):
@@ -343,6 +348,12 @@ class _FakePortalSession:
 
     def get(self, url, params=None, timeout=None, allow_redirects=False, **kw):
         self.calls.append(("GET", url, dict(params or {})))
+        if "/W2200_screens/" in url:
+            # ститика из корня сервера — БЕЗ входа (Tomcat отдаёт файл)
+            name = url.rsplit("/", 1)[-1]
+            if name in self.files:
+                return _FakeResp(200, self.files[name], "")
+            return _FakeResp(404, b"", "not found")
         if url.endswith("/w2200Data.jsp"):
             if self.logged_in:
                 return _FakeResp(200, b'{"generated":"x"}',
@@ -415,6 +426,47 @@ def test_main_client() -> None:
     except M.MainPortalError as e:
         check("не-PNG — MainPortalError «не отдал PNG»",
               "не отдал PNG" in str(e), str(e))
+
+    # --- статика из КОРНЯ сервера: /W2200_screens/<имя>.png — БЕЗ входа ---
+    stat = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
+    sfake = _FakePortalSession()
+    sfake.files["W2200_76648_20261221_160530.png"] = (
+        b"\x89PNG\r\n\x1a\n-static-from-server-root-")
+    stat.session, stat.timeout = sfake, 5.0
+    png, how = stat.get_screenshot_any(555, "W2200_76648_20261221_160530.png")
+    check("статика из корня сервера: PNG (способ static)",
+          how == "static"
+          and png == sfake.files["W2200_76648_20261221_160530.png"],
+          f"{how}, {png[:30]!r}")
+    posts = [c for c in sfake.calls if c[0] == "POST"]
+    check("статика — БЕЗ входа: POST /CheckUser не выполнялся",
+          not posts, str(posts[:1]))
+    statics = [c for c in sfake.calls if c[0] == "GET"
+               and "/W2200_screens/" in c[1]]
+    check("запрошен /W2200_screens/<имя>.png",
+          len(statics) == 1
+          and statics[0][1].endswith("W2200_76648_20261221_160530.png"),
+          str(statics[:1]))
+
+    # имени в корне нет -> запасной путь w2200Shot.jsp (с входом)
+    fb = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
+    fbfake = _FakePortalSession()               # files пуст, JSP отдаёт png
+    fb.session, fb.timeout = fbfake, 5.0
+    png, how = fb.get_screenshot_any(555, "W2200_76648_x.png")
+    check("статики нет — запасной w2200Shot.jsp (способ jsp)",
+          how == "jsp" and png == fbfake.png, how)
+    posts = [c for c in fbfake.calls if c[0] == "POST"
+             and c[1].endswith("/CheckUser")]
+    check("запасной путь — вход выполнен один раз", len(posts) == 1,
+          str(posts[:1]))
+
+    # подозрительное имя — не запрашивается вовсе
+    try:
+        stat.get_screenshot_static("../etc/passwd")
+        check("подозрительное имя файла — ошибка", False, "не бросил")
+    except M.MainPortalError as e:
+        check("подозрительное имя файла — MainPortalError",
+              "некорректное имя" in str(e), str(e)[:120])
 
     # имя файла
     check("имя файла скриншота",
@@ -519,6 +571,27 @@ def test_main_client_servers() -> None:
              and c[1].endswith("/CheckUser")]
     check("вход выполнялся и на втором сервере", len(posts) == 1,
           str(posts[:1]))
+
+    # --- статика из корня сервера: у второго файл в W2200_screens,
+    #     вход НЕ нужен вовсе (пароль не запрашивается) ---
+    M._clients_by_url.clear()
+    miss_st, has_st = _FakePortalSession(), _FakePortalSession()
+    miss_st.miss_ids.add("555")                     # и через JSP файла нет
+    has_st.files["W2200_76648_555.png"] = b"\x89PNG-static-root-2"
+    c1 = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
+    c1.session, c1.timeout = miss_st, 5.0
+    c2 = M.MainPortalClient(servers[1]["url"], "7", "svc-pass")
+    c2.session, c2.timeout = has_st, 5.0
+    M._clients_by_url[servers[0]["url"]] = c1
+    M._clients_by_url[servers[1]["url"]] = c2
+    png, server = M.fetch_screenshot(555, file_name="W2200_76648_555.png")
+    check("статика из корня второго сервера — PNG без пароля",
+          png == has_st.files["W2200_76648_555.png"]
+          and server == servers[1], f"{png[:20]!r}, {server!r}")
+    posts = [c for c in has_st.calls if c[0] == "POST"]
+    check("на сервере-источнике статики вход НЕ выполнялся",
+          not posts, str(posts[:1]))
+    M._clients_by_url.clear()
 
     # файла нет НИГДЕ -> «Скрин не найден» с перечнем серверов
     M._clients_by_url.clear()
@@ -633,10 +706,12 @@ def test_handlers() -> None:
 
     # клиенты всех серверов из serverlist с фейковыми сессиями: скрин
     # отдает первый сервер (C-0561) — как в жизни файл есть у того, кому
-    # установка прислала скрин
+    # установка прислала скрин. Файл лежит в КОРНЕ сервера (W2200_screens)
+    # — бот берёт статикой, БЕЗ входа
     servers = M.list_app_servers()
     M._clients_by_url.clear()
     fake_portal = _FakePortalSession()
+    fake_portal.files["W2200_76648_20261221_160530.png"] = fake_portal.png
     for s in servers:
         c = M.MainPortalClient(s["url"], "7", "svc-pass")
         c.session, c.timeout = fake_portal, 5.0
@@ -671,10 +746,15 @@ def test_handlers() -> None:
           any("Последние скриншоты установок" in t and "W2200_76648" in t
               for t in fake.sent), str(fake.sent)[:200])
 
+    fake_portal.calls.clear()
     _send("скрин 76648")
     check("«скрин 76648»: PNG-файл загружен в чат",
           len(fake.files) == 1 and fake.files[0][1] == fake_portal.png,
           str(fake.files)[:200])
+    check("«скрин 76648» — статика из корня: вход не выполнялся",
+          not any(c[0] == "POST" and c[1].endswith("/CheckUser")
+                  for c in fake_portal.calls),
+          str(fake_portal.calls)[:200])
     check("«скрин 76648»: подпись с именем файла и сервером-источником",
           fake.files and "W2200_76648_20261221_160530.png" in fake.files[0][2]
           and "C-0561 (127.0.0.1:8084)" in fake.files[0][2],
@@ -691,6 +771,9 @@ def test_handlers() -> None:
     # все серверы недоступны (сеть) — метаданные всё равно приходят
     class _DeadPortal:
         def get_screenshot(self, screen_id, thumb=False):
+            raise M.MainPortalError("Портал Main недоступен: connection refused")
+
+        def get_screenshot_any(self, screen_id, file_name="", thumb=False):
             raise M.MainPortalError("Портал Main недоступен: connection refused")
 
     saved = dict(M._clients_by_url)

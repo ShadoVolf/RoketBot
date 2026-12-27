@@ -1,22 +1,31 @@
 """HTTP-клиент портала Main (серверы приложений NPK2) — скриншоты W2200.
 
-Скриншоты экранов установок хранятся на диске СЕРВЕРОВ приложений Main
-(каталог W2200_SCREENS_DIRECTORY), в БД — только метаданные
-(w2200_screens). Отдаёт PNG страница ``w2200Shot.jsp?ID=<строка
-w2200_screens>`` — как и весь портал, страница требует входа (сессия
-``loginuser``, AccessLevel <= 10).
+Скриншоты экранов установок хранятся на диске СЕРВЕРОВ приложений Main.
+ОСНОВНОЕ место (сервер Main, ветка fix/w2200-screens-webapp-root):
+папка ``W2200_screens`` в КОРНЕ сервера (корне веб-приложения) — файлы
+из неё Tomcat отдаёт по HTTP НАПРЯМУЮ, БЕЗ входа на портал:
+
+    http://<сервер>:<порт>/W2200_screens/<имя>.png
+
+Имя файла бот знает из БД (w2200_screens.FileName). Запасной путь —
+страница ``w2200Shot.jsp?ID=<строка w2200_screens>`` (требует входа;
+отыскивает и СТАРЫЕ файлы, писавшиеся в
+SYNC_FILES_DIRECTORY/W2200_screens из servers_options — локально это
+был относительный путь «Server\\W2200_screens»).
 
 Адреса серверов берутся АВТОМАТИЧЕСКИ из таблицы ``serverlist`` MySQL-БД
 бота (как ``Servers.listServers("Aplication")`` на портале Main):
 серверы типа Application (в таблице пишется 'Aplication') c Active=1 И
 Online=1. PNG-файл лежит на диске ТОГО сервера, куда установка прислала
 скрин, поэтому картинка ищется на ВСЕХ серверах по очереди
-(fetch_screenshot) — отдаёт сервер, у которого файл есть; ни один не
+(fetch_screenshot: сначала статикой из корня без пароля, затем через
+w2200Shot.jsp) — отдаёт сервер, у которого файл есть; ни один не
 ответил PNG -> «Скрин не найден» с перечнем проверенных серверов.
 Таблица serverlist недоступна/пуста -> запасной адрес MAIN_BASE_URL
 из .env (как раньше, один сервер).
 
-Вход выполняется САМ бот — пароль в чат вводить не нужно:
+Вход (только для запасного пути w2200Shot.jsp) выполняется САМ бот —
+пароль в чат вводить не нужно:
 
   1. сервисная учётка ``MAIN_LOGIN``/``MAIN_PASSWORD`` из .env — MAIN_LOGIN
      это ID пользователя из таблицы «пользователи» (так же работает форма
@@ -43,6 +52,7 @@ import logging
 import os
 import re
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 from sqlalchemy import text
@@ -60,6 +70,14 @@ _MAX_ACCESS_LEVEL = 10
 # допускаем и правильное 'Application' (выборка то же, что
 # Servers.listServers("Aplication") на портале Main)
 _SERVER_TYPE_SQL = "(`Type` = 'Aplication' OR `Type` = 'Application')"
+
+# папка скриншотов в КОРНЕ сервера Main (создаётся сервером при приёме
+# скрина, ветка fix/w2200-screens-webapp-root): файлы из неё Tomcat отдаёт
+# по HTTP напрямую — БЕЗ входа на портал
+_SCREENS_FOLDER = "W2200_screens"
+
+# безопасное имя файла для запроса из корня сервера: буквы/цифры/._-
+_SAFE_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 class MainPortalError(RuntimeError):
@@ -132,9 +150,47 @@ class MainPortalClient:
             self._login()
 
     # ------------------------------------------------------------ скриншот
+    def get_screenshot_static(self, file_name: str) -> bytes:
+        """PNG НАПРЯМУЮ из корня сервера: /W2200_screens/<имя>.png.
+
+        Папка W2200_screens в корне веб-приложения создаётся сервером
+        Main при приёме скриншота (ветка fix/w2200-screens-webapp-root);
+        файлы из неё Tomcat отдаёт как статику — БЕЗ входа на портал,
+        пароль не нужен (исходное требование команды «скрин <№>»).
+
+        404 — файла нет на ЭТОМ сервере (обычная ситуация: файл лежит на
+        другом); MainPortalError с короткой причиной.
+        """
+        name = str(file_name or "").strip()
+        if not name or not _SAFE_FILE_NAME.match(name):
+            raise MainPortalError(
+                f"некорректное имя файла скриншота: {name!r}")
+        url = f"{self.base_url}/{_SCREENS_FOLDER}/{quote(name)}"
+        try:
+            resp = self.session.get(url, timeout=self.timeout,
+                                    allow_redirects=False)
+        except requests.RequestException as e:
+            raise MainPortalError(
+                f"Портал Main недоступен ({self.base_url}): {e}") from e
+        if resp.status_code == 404:
+            raise MainPortalError(
+                f"файла нет в корне сервера (папка {_SCREENS_FOLDER})")
+        if resp.status_code != 200:
+            raise MainPortalError(
+                f"Портал Main ответил HTTP {resp.status_code} на "
+                f"{_SCREENS_FOLDER}/{name}")
+        content = resp.content or b""
+        if not content.startswith(b"\x89PNG"):
+            raise MainPortalError(
+                "Портал Main не отдал PNG: "
+                + content[:200].decode("utf-8", "replace").strip())
+        return content
+
     def get_screenshot(self, screen_id: int, thumb: bool = False) -> bytes:
         """PNG скриншота по ID строки w2200_screens (w2200Shot.jsp).
 
+        Запасной путь (требует входа): находит и СТАРЫЕ файлы, писавшиеся
+        в SYNC_FILES_DIRECTORY/W2200_screens из servers_options.
         thumb=True — уменьшенная копия (width=600, как на psiInstallations).
         401 — повторный вход и одна повторная попытка (сессия протухла).
         404 — записи/файла нет: MainPortalError с текстом страницы.
@@ -163,6 +219,23 @@ class MainPortalClient:
                 "Портал Main не отдал PNG: "
                 + content[:200].decode("utf-8", "replace").strip())
         return content
+
+    def get_screenshot_any(self, screen_id: int, file_name: str = "",
+                           thumb: bool = False) -> tuple:
+        """PNG всеми путями: (байты, способ 'static' | 'jsp').
+
+        1) статика из корня сервера (W2200_screens/<имя>) — БЕЗ пароля,
+           основное место хранения на сервере Main;
+        2) w2200Shot.jsp?ID=<строка> — с входом; отыщет и старые файлы,
+           писавшиеся в Server\\W2200_screens (servers_options), и серверы
+           со старой сборкой без папки в корне.
+        """
+        if file_name and not thumb:
+            try:
+                return self.get_screenshot_static(file_name), "static"
+            except MainPortalError:
+                pass                                  # пробуем запасной путь
+        return self.get_screenshot(screen_id, thumb=thumb), "jsp"
 
     def _get_shot(self, params: dict) -> requests.Response:
         try:
@@ -296,16 +369,20 @@ def get_servers() -> list[tuple[dict, MainPortalClient]]:
     return out
 
 
-def fetch_screenshot(screen_id: int,
-                     thumb: bool = False) -> tuple[bytes, dict]:
+def fetch_screenshot(screen_id: int, file_name: str = "",
+                     thumb: bool = False) -> tuple:
     """PNG скриншота со ВСЕХ серверов приложений: (байты, сервер-источник).
 
     PNG-файл лежит на диске ТОГО сервера, куда установка прислала скрин
-    (UploadScreenShot), метаданные в БД общие — поэтому запрос
-    ``w2200Shot.jsp?ID=..`` повторяется на каждом сервере из serverlist
-    (Active=1, Online=1): отдаёт сервер, у которого файл есть. Сервер,
-    ответивший не-PNG/404/недоступный, пропускается — пробуем следующий
-    (как restoreFromServers в ArchiveFileDownload портала Main).
+    (UploadScreenShot — в папку W2200_screens КОРНЯ сервера), метаданные
+    в БД общие. На каждом сервере из serverlist (Active=1, Online=1)
+    пробуем по порядку (main_client.get_screenshot_any):
+      1) ``/W2200_screens/<имя>.png`` — статика из корня сервера, БЕЗ
+         пароля (file_name из строки w2200_screens);
+      2) ``w2200Shot.jsp?ID=..`` — с входом; находит и СТАРЫЕ файлы,
+         писавшиеся в Server\\W2200_screens (servers_options).
+    Сервер, ответивший не-PNG/404/недоступный, пропускается — пробуем
+    следующий (как restoreFromServers в ArchiveFileDownload портала Main).
 
     Ни один сервер не отдал PNG -> MainPortalError «Скрин не найден»
     с перечнем проверенных серверов и краткой причиной по каждому.
@@ -323,9 +400,10 @@ def fetch_screenshot(screen_id: int,
     for server, client in servers:
         label = server_label(server)
         try:
-            png = client.get_screenshot(screen_id, thumb=thumb)
-            log.info("Скрин W2200 ID %s: получен с сервера %s",
-                     screen_id, label)
+            png, how = client.get_screenshot_any(screen_id, file_name,
+                                                 thumb=thumb)
+            log.info("Скрин W2200 ID %s: получен с сервера %s (%s)",
+                     screen_id, label, how)
             return png, server
         except MainPortalError as e:
             reason = _short_reason(e)
@@ -335,13 +413,17 @@ def fetch_screenshot(screen_id: int,
         f"Скрин не найден (строка ID {screen_id}): "
         + ("; ".join(tried) if tried else "серверы не отвечают")
         + ". Проверены серверы: "
-        + ", ".join(server_label(s) or s.get("url", "?") for s, _ in servers))
+        + ", ".join(server_label(s) or s.get("url", "?") for s, _ in servers)
+        + (". Файл ищется в корне сервера (папка " + _SCREENS_FOLDER
+           + ", без пароля) и через w2200Shot.jsp; сервер пишет новые "
+           "скрины в корень — старые лежат в Server\\W2200_screens"
+           if file_name else ""))
 
 
 def _short_reason(e: Exception) -> str:
     """Причина отказа сервера одним-двумя словами (для итогового списка)."""
     s = str(e)
-    if "не найден" in s:
+    if "не найден" in s or "файла нет" in s:
         return "файла нет"
     if "недоступен" in s or "Timeout" in s or "timed out" in s.lower():
         return "недоступен"

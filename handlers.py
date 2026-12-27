@@ -759,8 +759,11 @@ class CommandHandler:
 
         PNG ищется на ВСЕХ серверах приложений из serverlist (Active=1,
         Online=1, тип Application): файл лежит на диске того сервера,
-        куда установка прислала скрин, — отдаёт сервер, у которого файл
-        есть (main_client.fetch_screenshot). Ни один сервер не отдал PNG
+        куда установка прислала скрин. Основной путь — статика из
+        КОРНЯ сервера (/W2200_screens/<имя>.png, без пароля: папку
+        наполняет сервер Main, ветка fix/w2200-screens-webapp-root);
+        запасной — w2200Shot.jsp?ID=<строка> с входом (main_client.
+        fetch_screenshot). Ни один сервер не отдал PNG
         -> «Скрин не найден» с перечнем проверенных серверов.
         """
         res = w2200_service.screen_for(inst or "")
@@ -769,7 +772,9 @@ class CommandHandler:
             return
         installation, screen = res["installation"], res["screen"]
         try:
-            png, server = main_client.fetch_screenshot(int(screen["id"]))
+            png, server = main_client.fetch_screenshot(
+                int(screen["id"]),
+                file_name=str(screen.get("file_name") or "").strip())
         except MainPortalError as e:
             log.warning("Скриншот W2200 (строка ID %s): %s", screen["id"], e)
             info = w2200_service.format_screen_info(installation, screen)

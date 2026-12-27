@@ -17,10 +17,12 @@ w2200Data.jsp на сервере Main):
 
 Команды бота читают таблицы напрямую из MySQL (как w2200Data.jsp) и
 работают БЕЗ пароля в чате. Сам PNG-файл лежит на диске сервера
-приложений Main — картинку бот ищет на ВСЕХ серверах из serverlist
-(Active=1, Online=1, тип Application) и берёт у того, у которого файл
-есть (main_client.py: w2200Shot.jsp?ID=..; нет нигде — «скрин не
-найден»).
+приложений Main — ОСНОВНОЕ место: папка W2200_screens в КОРНЕ сервера
+(бот берёт оттуда напрямую по HTTP, без входа; сервер Main, ветка
+fix/w2200-screens-webapp-root); запасной путь — w2200Shot.jsp.
+Картинка ищется на ВСЕХ серверах из serverlist (Active=1, Online=1,
+тип Application) и берётся у того, у которого файл есть; нет нигде —
+«скрин не найден» (main_client.fetch_screenshot).
 """
 from __future__ import annotations
 
