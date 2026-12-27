@@ -13,15 +13,18 @@ import chat_parser
 import error_log_service
 import graph_service
 import interval_service
+import main_client
 import pdf_render
 import protocol_service
 import spec_service
 import stats_service
 import sqlweb_llm
 import sqlweb_service
+import w2200_service
 import docsweb_service
 from sqlweb_client import SqlWebError
 from docsweb_client import DocsWebError
+from main_client import MainPortalError
 from chat_parser import parse as _parse_commands
 from chat_parser import mask_password
 from chat_parser import mask_docsweb_password
@@ -54,6 +57,13 @@ HELP_TEXT = """*RocketBot* — ассистент по спецификация�
   • `статистика JN4450-JN4460` — то же по номерам резонаторов
   • `статистика тип РК450 за 2024 [F/R]` — статистика по типу резонаторов за период: за 2024, за 01.2024-06.2024, за 01.01.2024-30.06.2024, за январь 2025, за последние 30 дней / квартал / год
   • `статистика pdf мск 456` / `статистика pdf тип РК450 за 2024` — то же + PDF-отчёт (таблица + графики плотности) в чат
+  • `w2200` / `состояние установок` — таблица состояния установок ПСИ из
+    w2200_status: камеры RUN/STOP («Работаем/Стоим»), Set/Actual, Δ температур,
+    сигналы OK/WARNING/ERROR; `w2200 76648` — состояние одной установки
+    (серийный номер, ID или IP)
+  • `скрин 76648` / `w2200 скрин 76648` — ПОСЛЕДНИЙ скриншот экрана установки
+    (картинка в чат, БЕЗ пароля — бот сам входит на портал Main);
+    `скрины` / `w2200 скрины` — последние скриншоты всех установок
   • `sql help` — режим SQL-сервера (Sql-web-client): подключения, таблицы,
     данные, SQL, экспорт. Вход `sql вход <логин> <пароль>` — только роль «Администратор»
   • `sql ai <описание>` — LLM сама напишет SQL по фразе и выполнит его
@@ -716,6 +726,94 @@ class CommandHandler:
             self.client.send_message(room_id, f"[ERR] {res['error']}")
             return
         self.client.send_long(room_id, interval_service.format_profiles_list(res))
+
+    # ------------------------------------------------------- установки W2200
+    def _do_w2200(self, room_id: str, params: dict) -> None:
+        """Состояние установок ПСИ (w2200_status) и скриншоты (w2200_screens).
+
+        Команды работают без пароля: состояние читается из MySQL напрямую,
+        PNG-скриншот бот забирает с портала Main сам (main_client.py).
+        """
+        cmd = (params or {}).get("cmd") or "status"
+        inst = (params or {}).get("inst")
+        if cmd == "screen" and inst:
+            self._w2200_screen(room_id, inst)
+            return
+        if cmd == "screen" or cmd == "screens":
+            # «скрин» без номера установки — покажем список последних скринов
+            res = w2200_service.screens_last()
+            self.client.send_long(room_id, w2200_service.format_screens_list(res))
+            return
+        # cmd == "status"
+        if inst:
+            res = w2200_service.status_for(inst)
+            self.client.send_long(room_id, w2200_service.format_status(res,
+                                                                       one=True))
+            return
+        res = w2200_service.status_all()
+        self.client.send_long(room_id, w2200_service.format_status(res))
+
+    def _w2200_screen(self, room_id: str, inst: Optional[str]) -> None:
+        """Последний скриншот установки: метаданные из БД + PNG в чат."""
+        res = w2200_service.screen_for(inst or "")
+        if res.get("error"):
+            self.client.send_long(room_id, w2200_service.format_error(res))
+            return
+        installation, screen = res["installation"], res["screen"]
+        info = w2200_service.format_screen_info(installation, screen)
+        client = main_client.get_client()
+        if client is None:
+            hint = ("PNG-картинка не получена: не задан адрес портала Main — "
+                    "добавьте в .env MAIN_BASE_URL (и при необходимости "
+                    "MAIN_LOGIN/MAIN_PASSWORD); данные из БД выше.")
+            if not SETTINGS.main_base_url:
+                self.client.send_long(room_id, info + "\n[!] " + hint)
+            else:
+                self.client.send_long(
+                    room_id, info + "\n[!] PNG-картинка не получена: клиент "
+                    "портала не создан (проверьте MAIN_BASE_URL/MAIN_LOGIN "
+                    "в .env).")
+            return
+        try:
+            png = client.get_screenshot(int(screen["id"]))
+        except MainPortalError as e:
+            log.warning("Скриншот W2200 (строка ID %s): %s", screen["id"], e)
+            self.client.send_long(
+                room_id, info + f"\n[!] PNG-картинка не получена: {e}")
+            return
+        path = self._save_w2200_png(png, installation, screen)
+        if not path:
+            self.client.send_long(
+                room_id, info + "\n[ERR] Не удалось сохранить PNG во "
+                "временный файл (каталог отчётов)")
+            return
+        try:
+            self.client.upload_file(room_id, str(path), message=info)
+        except RocketChatError as e:
+            log.warning("Загрузка скриншота %s не удалась: %s", path, e)
+            self.client.send_long(
+                room_id, info + f"\n[ERR] Файл в чат не отправлен: {e}")
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _save_w2200_png(png: bytes, installation: dict, screen: dict):
+        """PNG во временный файл в каталоге отчётов (None — не удалось)."""
+        try:
+            folder = SETTINGS.reports_dir
+            folder.mkdir(parents=True, exist_ok=True)
+            name = main_client.screenshot_file_name(
+                installation.get("serial") or installation.get("id"),
+                screen.get("id"))
+            path = folder / name
+            path.write_bytes(png)
+            return path
+        except OSError as e:
+            log.warning("Не сохранён PNG скриншота: %s", e)
+            return None
 
     def _do_protocol_search(self, room_id: str, params: dict) -> None:
         if (params.get("protokol_id") and not params.get("msk")

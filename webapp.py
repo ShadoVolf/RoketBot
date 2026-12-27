@@ -69,6 +69,7 @@ SECRET_KEYS = (
     "SQLWEB_ADMIN_PASSWORD",
     "DOCSWEB_PASSWORD",
     "DOCSWEB_ADMIN_PASSWORD",
+    "MAIN_PASSWORD",
 )
 
 SETTING_KEYS = (
@@ -102,6 +103,12 @@ SETTING_KEYS = (
     "DOCSWEB_TIMEOUT", "DOCSWEB_VERIFY_SSL", "DOCSWEB_CA_BUNDLE",
     "DOCSWEB_COMMANDS_ENABLED", "DOCSWEB_COMMANDS_FILE",
     "DOCSWEB_LIST_LIMIT", "DOCSWEB_REV_LIMIT", "DOCSWEB_PDF_CHARS_MIN",
+    # состояние установок W2200 и скриншоты (w2200_service/main_client)
+    "MAIN_BASE_URL", "MAIN_LOGIN", "MAIN_PASSWORD", "MAIN_AUTOLOGIN",
+    "MAIN_TIMEOUT", "MAIN_VERIFY_SSL", "MAIN_CA_BUNDLE",
+    "DB_W2200_STATUS_TABLE", "DB_W2200_SCREENS_TABLE",
+    "DB_PROGRAM_OPTIONS_TABLE", "DB_MACHINES_TABLE",
+    "W2200_FRESH_MINUTES", "W2200_STATUS_LIMIT", "W2200_SCREENS_LIMIT",
 )
 
 ENV_DEFAULTS: dict[str, str] = {
@@ -196,6 +203,24 @@ ENV_DEFAULTS: dict[str, str] = {
     "DOCSWEB_LIST_LIMIT": "30",
     "DOCSWEB_REV_LIMIT": "20",
     "DOCSWEB_PDF_CHARS_MIN": "1200",
+    # --- установки W2200: состояние и скриншоты (w2200_service/main_client) --
+    # Портал Main для PNG-скриншотов: пусто = только метаданные из БД.
+    # MAIN_LOGIN — ID пользователя из таблицы «пользователи» (как в форме
+    # входа портала); пусто = автовход учёткой из БД (MAIN_AUTOLOGIN=true).
+    "MAIN_BASE_URL": "",
+    "MAIN_LOGIN": "",
+    "MAIN_PASSWORD": "",
+    "MAIN_AUTOLOGIN": "true",
+    "MAIN_TIMEOUT": "30",
+    "MAIN_VERIFY_SSL": "true",
+    "MAIN_CA_BUNDLE": "",
+    "DB_W2200_STATUS_TABLE": "w2200_status",
+    "DB_W2200_SCREENS_TABLE": "w2200_screens",
+    "DB_PROGRAM_OPTIONS_TABLE": "Program_Options_ID",
+    "DB_MACHINES_TABLE": "machines",
+    "W2200_FRESH_MINUTES": "30",
+    "W2200_STATUS_LIMIT": "600",
+    "W2200_SCREENS_LIMIT": "60",
 }
 
 # Имена таблиц БД: пустое значение в .env недопустимо — оно перекрывает
@@ -206,6 +231,8 @@ ENV_DEFAULTS: dict[str, str] = {
 TABLE_KEYS_NONEMPTY = {
     "DB_SPEC_TABLE", "DB_PSIDATA_TABLE", "DB_PSIDATA_TEMP_TABLE",
     "DB_SPC_MAP_TABLE", "DB_PSIDATA_MAP_TABLE", "DB_PROTOCOL_HEADER_TABLE",
+    "DB_W2200_STATUS_TABLE", "DB_W2200_SCREENS_TABLE",
+    "DB_PROGRAM_OPTIONS_TABLE", "DB_MACHINES_TABLE",
 }
 
 
@@ -730,6 +757,12 @@ def create_app(manager: BotManager) -> FastAPI:
         try:
             import docsweb_service
             docsweb_service.drop_client()
+        except Exception:                                # noqa: BLE001
+            pass
+        # клиент портала Main для скриншотов W2200 (MAIN_* в .env)
+        try:
+            import main_client
+            main_client.reset_client()
         except Exception:                                # noqa: BLE001
             pass
         manager.append_log("SYSTEM", "settings",

@@ -96,6 +96,17 @@ INTENTS: dict[str, dict] = {
                    "date_to": "str ISO YYYY-MM-DD (конец периода)",
                    "pdf": "bool (нужен PDF-отчёт)"},
     },
+    "w2200": {
+        "desc": ("состояние установок ПСИ W2200 из таблицы w2200_status "
+                 "(камеры RUN/STOP, температуры Set/Actual, тревоги) и "
+                 "скриншоты экранов установок из w2200_screens; пароль "
+                 "не нужен"),
+        "params": {"cmd": "str (\"status\" — таблица состояния, \"screens\" — "
+                          "последние скриншоты всех установок, \"screen\" — "
+                          "последний скриншот ОДНОЙ установки картинкой в чат)",
+                   "inst": "str (серийный номер установки, например 76648, "
+                             "или её ID/IP; не указан — по всем установкам)"},
+    },
 }
 
 _INTENT_KEYS = frozenset(INTENTS)
@@ -123,6 +134,8 @@ _SYSTEM_PROMPT = """Ты — парсер команд ассистента по
   «статистика по мск 26-6537, 26-6597 по Tmin» -> {{"intent": "stat", "params": {{"msk": "26-6537", "msks": ["26-6537", "26-6597"], "fields": ["Tmin"]}}}}
   «общая статистика по мск 26-6537, 26-6597 по Tmin» -> {{"intent": "stat", "params": {{"msk": "26-6537", "msks": ["26-6537", "26-6597"], "mode": "combined", "fields": ["Tmin"]}}}}
   «статистика по типу РК450 за 2024 год в pdf» -> {{"intent": "stat", "params": {{"rtype": "РК450", "date_from": "2024-01-01", "date_to": "2024-12-31", "pdf": true}}}}
+  «покажи состояние установок w2200» -> {{"intent": "w2200", "params": {{"cmd": "status"}}}}
+  «пришли последний скриншот установки 76648» -> {{"intent": "w2200", "params": {{"cmd": "screen", "inst": "76648"}}}}
   «привет» -> {{"intent": "unknown", "params": {{}}}}"""
 
 
@@ -274,6 +287,16 @@ def _coerce_params(intent: str, params) -> dict:
             mv = str(val).strip().lower()
             if mv in ("combined", "split"):
                 out[key] = mv
+        elif key == "cmd":
+            # w2200: нормализация подкоманды из фразы LLM
+            mv = str(val).strip().lower()
+            if mv in ("screen", "скрин", "shot", "последний", "last",
+                      "картинка", "картинку"):
+                out[key] = "screen"
+            elif mv in ("screens", "скрины", "list", "список", "все"):
+                out[key] = "screens"
+            else:
+                out[key] = "status"
         elif key == "fields":
             fl = _split_fields(val)
             if fl:

@@ -18,6 +18,11 @@
   * «статистика мск 456 [FL]» / «статистика JN4450-JN4460» — статистика измерений
   * «статистика тип РК450 за 2024 [F/R]» — статистика по типу резонаторов за период
   * «статистика pdf мск 456» — статистика + PDF-отчёт в чат
+  * «w2200» / «состояние установок» — таблица состояния установок ПСИ
+    (w2200_status); «w2200 76648» — состояние одной установки
+  * «скрин 76648» / «w2200 скрин 76648» — ПОСЛЕДНИЙ скриншот экрана
+    установки (картинка в чат, без пароля); «скрины» / «w2200 скрины» —
+    последние скриншоты всех установок
   * «help» / «помощь»
 
 Возвращает {'intent': str, 'params': dict} или None.
@@ -46,6 +51,13 @@ _SEARCH_SPEC_RE = re.compile(
 
 _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
 _TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
+# --- состояние установок W2200 (таблицы w2200_status/w2200_screens) ----------
+_W2200_KW_RE = re.compile(r"\bw2200\b", re.I)
+_SCREEN_KW_RE = re.compile(
+    r"\b(?:скрин\w*|снимок\w*|screens?|shots?)\b", re.I)
+_INSTALL_KW_RE = re.compile(r"\b(?:установ\w*|камер\w*)\b", re.I)
+_STATUS_KW_RE = re.compile(r"\b(?:состояни\w*|статус)\b", re.I)
+
 _STAT_KW_RE = re.compile(
     r"\b(?:статистик\w*|стат|stats?|statistics)\b", re.I)
 _STAT_ALL_RE = re.compile(
@@ -467,6 +479,52 @@ def _strip_pdf_words(s: str) -> str:
     return _PDF_KW_RE.sub(" ", s or "").strip(" \t:№#«»\"'.,;!?…")
 
 
+# ------------------------------------------------------------- W2200 / скрины
+def _w2200_extract_inst(t: str) -> Optional[str]:
+    """Номер установки из текста команды (IP или серийный/Program_ID).
+
+    Токен w2200 вырезается заранее (иначе его «2200» станет номером).
+    """
+    s = _W2200_KW_RE.sub(" ", t)
+    m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", s)          # IP
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:\bid\b|№|#)\s*[:№]?\s*(\d{1,10})", s, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"(?<![A-Za-zА-Яа-я0-9])(\d{1,10})(?![A-Za-zА-Яа-я0-9])", s)
+    if m:
+        return m.group(1)
+    return None
+
+
+def parse_w2200(text: str) -> Optional[dict]:
+    """Разбор команд состояния установок W2200 и их скриншотов.
+
+    Триггеры — «w2200», «скрин/скриншот/снимок» или «состояние/статус
+    установок/камер»:
+      «w2200» / «состояние установок»      — все установки (w2200_status);
+      «w2200 76648» / «состояние установки 76648» — одна установка;
+      «скрин 76648» / «w2200 скрин 76648» — ПОСЛЕДНИЙ скриншот установки;
+      «скрины» / «w2200 скрины» — последние скриншоты всех установок.
+    """
+    t = (text or "").strip()
+    if not t:
+        return None
+    low = t.lower()
+    has_screen = bool(_SCREEN_KW_RE.search(low))
+    if not has_screen and not _W2200_KW_RE.search(low):
+        # «состояние установок ПСИ» / «статус камер» — тоже команда состояния
+        if not (_STATUS_KW_RE.search(low) and _INSTALL_KW_RE.search(low)):
+            return None
+    inst = _w2200_extract_inst(t)
+    if has_screen:
+        if inst:
+            return {"intent": "w2200", "params": {"cmd": "screen", "inst": inst}}
+        return {"intent": "w2200", "params": {"cmd": "screens"}}
+    return {"intent": "w2200", "params": {"cmd": "status", "inst": inst}}
+
+
 def parse(text: str) -> Optional[dict]:
     if not text or not text.strip():
         return None
@@ -486,6 +544,13 @@ def parse(text: str) -> Optional[dict]:
     docsweb = parse_docsweb(t)
     if docsweb is not None:
         return docsweb
+
+    # --- состояние установок W2200 / скриншоты (без пароля) -----------------
+    # До остальных команд: «w2200», «скрин …», «состояние установок» —
+    # узкие ключевые слова, с остальными интентами не пересекаются.
+    w2200 = parse_w2200(t)
+    if w2200 is not None:
+        return w2200
 
     if _HELP_RE.match(low):
         return {"intent": "help", "params": {}}
