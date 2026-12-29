@@ -1,28 +1,23 @@
 """Автотесты W2200: таблица состояния установок ПСИ (w2200_status)
-и скриншоты экранов установок (w2200_screens, PNG с портала Main).
+и скриншоты экранов установок — PNG из MySQL (w2200_last_screen).
 
-Запуск: python -I tests_w2200.py (MySQL и сервер Main не нужны)
+Запуск: python -I tests_w2200.py (MySQL не нужна)
 
-Мок-БД подменяется до импорта сервисов (как в tests_spec_loadtype.py);
-HTTP-обмен с порталом Main имитирует FakeSession (вместо requests.Session).
+Мок-БД подменяется до импорта сервисов (как в tests_spec_loadtype.py).
 
 Проверяются:
   * chat_parser.parse: «w2200», «w2200 76648», «состояние установок»,
     «скрин 76648», «скрины», IP-адрес, несовпадение со старыми командами;
   * w2200_service: последняя запись каждой камеры (чтение ID DESC),
     RUN/STOP, свежесть 30 мин, Δ температур, разрешение установки
-    (серийный/Program_ID/IP), метаданные скриншотов, форматирование,
-    ошибка «таблицы нет» с подсказкой миграции Main;
-  * main_client: адреса серверов из таблицы serverlist (Active=1,
-    Online=1, тип Aplication), перебор ВСЕХ серверов для PNG (первый
-    без файла — берём у следующего), PNG НАПРЯМУЮ из корня сервера
-    (/W2200_screens/<имя>.png — статика БЕЗ входа), запасной путь
-    w2200Shot.jsp с входом POST /CheckUser (повторный вход после 401,
-    404, автовход учёткой из таблицы «пользователи»), «Скрин не
-    найден» при отсутствии на всех, откат на MAIN_BASE_URL без
-    serverlist;
+    (серийный/Program_ID/IP);
+  * скриншоты из w2200_last_screen (ScreenShot MEDIUMBLOB): список
+    «скрины» (метаданные БЕЗ бинарника), «скрин <№>» — метаданные + PNG
+    из БД, ScreenShot NULL / не-PNG, память (bytearray), имя файла
+    для чата, ошибка «таблицы нет» с подсказкой CREATE TABLE;
   * handlers: полный цикл `w2200` и `скрин <№>` — PNG приходит в чат
-    с сервером-источником, пароль из чата НЕ запрашивается.
+    ИЗ БД (HTTP-запросов нет), пароль не запрашивается; пустой/битый
+    ScreenShot — понятное сообщение без картинки.
 """
 from __future__ import annotations
 
@@ -30,21 +25,16 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from pathlib import Path
-
-import requests
 
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))
 
 # --- настройки ДО импорта config (SETTINGS читает env один раз) ------------
-_BASE_URL = "http://127.0.0.1:8988"
-os.environ["MAIN_BASE_URL"] = _BASE_URL
-os.environ["MAIN_LOGIN"] = "7"            # ID пользователя портала
-os.environ["MAIN_PASSWORD"] = "svc-pass"
 os.environ["BOT_LOG_LEVEL"] = "ERROR"
 os.environ["BOT_REPORTS_DIR"] = tempfile.mkdtemp(prefix="w2200_reports_")
+# HTTP-клиент серверов приложений (main_client.py) удалён: PNG читается
+# из MySQL, MAIN_*/serverlist больше не задействованы
 
 _FAILS: list[str] = []
 
@@ -90,15 +80,29 @@ _STATUS_ROWS = [
      "ActualTemp": 1.0, "Alarm": "OK", "DateTime": _FRESH,
      "ServerTime": _FRESH},
 ]
-_SCREENS_ROWS = [
-    {"ID": 555, "Program_ID": "27", "IP": "172.16.20.61",
+
+# w2200_last_screen: ПОСЛЕДНИЙ скрин каждой установки (PK Program_ID,
+# сервер Main переписывает строку) — ScreenShot MEDIUMBLOB = сам PNG
+_PNG_76648 = b"\x89PNG\r\n\x1a\n-fake-w2200-screenshot-76648-"
+_PNG_72739 = b"\x89PNG\r\n\x1a\n-fake-w2200-screenshot-72739-"
+_LAST_SCREEN_ROWS = [
+    {"Program_ID": "27", "Serial": "76648", "IP": "172.16.20.61",
      "FileName": "W2200_76648_20261221_160530.png", "Size": 421000,
-     "HasWarning": "", "HasError": "", "DateTime": _FRESH,
-     "ServerTime": _FRESH},
-    {"ID": 554, "Program_ID": "31", "IP": "172.16.20.71",
+     "ScreenShot": _PNG_76648, "DateTime": _FRESH, "ServerTime": _FRESH},
+    # blob от драйвера пришёл bytearray — приводится к bytes
+    {"Program_ID": "31", "Serial": "72739", "IP": "172.16.20.71",
      "FileName": "W2200_72739_20261221_155000.png", "Size": 384000,
-     "HasWarning": "1", "HasError": "", "DateTime": _STALE,
+     "ScreenShot": bytearray(_PNG_72739), "DateTime": _STALE,
      "ServerTime": _STALE},
+    # строка есть, картинка ещё не записана (NULL)
+    {"Program_ID": "99", "Serial": "79999", "IP": "172.16.20.99",
+     "FileName": "W2200_79999_20261221_100000.png", "Size": None,
+     "ScreenShot": None, "DateTime": _OLD_TIME, "ServerTime": _OLD_TIME},
+    # blob есть, но не PNG (мусор в колонке)
+    {"Program_ID": "55", "Serial": "71111", "IP": "172.16.20.55",
+     "FileName": "W2200_71111_20261221_090000.png", "Size": 123,
+     "ScreenShot": b"<html>not a png</html>", "DateTime": None,
+     "ServerTime": None},
 ]
 _POI_ROWS = [
     {"ID": "27", "Type": "1", "IP": "172.16.20.61", "Serial": "76648",
@@ -107,32 +111,37 @@ _POI_ROWS = [
      "Machine_Type": "2", "Date_Registration": "2024-06-01 10:00:00"},
     {"ID": "99", "Type": "1", "IP": "172.16.20.99", "Serial": "79999",
      "Machine_Type": "2", "Date_Registration": "2025-01-01 10:00:00"},
+    {"ID": "55", "Type": "1", "IP": "172.16.20.55", "Serial": "71111",
+     "Machine_Type": "2", "Date_Registration": "2025-02-01 10:00:00"},
+    # установка со справочника, но скрина ещё не присылала (строки нет)
+    {"ID": "77", "Type": "1", "IP": "172.16.20.77", "Serial": "77777",
+     "Machine_Type": "2", "Date_Registration": "2025-03-01 10:00:00"},
     {"ID": "5", "Type": "User", "IP": "", "Serial": "User",
      "Machine_Type": "", "Date_Registration": ""},        # учётка — не установка
 ]
 _MACHINES_ROWS = [{"ID": "2", "Type": "W2200"}]
 
-# serverlist: активные серверы приложений (как в дампе БД); порты разные,
-# чтобы адреса в тесте были различимы
-_SERVERLIST_ROWS = [
-    {"ID": 1, "Name": "C-0561", "IP": "127.0.0.1", "Port": 8084},
-    {"ID": 7, "Name": "D-0215", "IP": "127.0.0.1", "Port": 8080},
-    {"ID": 13, "Name": "MES1", "IP": "127.0.0.1", "Port": 8081},
-    {"ID": 37, "Name": "MES2", "IP": "127.0.0.1", "Port": 8082},
-]
-# SQL-запросы мока (проверка фильтров Active/Online/Type в serverlist)
+# SQL-запросы мока (проверки: список «скрины» без MEDIUMBLOB, скрин —
+# WHERE Program_ID с параметром)
 _SQL_LOG: list[str] = []
+_SQL_PARAMS: list[dict] = []
 
 
 def _mock_fetchall(sql, params=None):
     sql_l = (sql or "").lower()
     _SQL_LOG.append(sql or "")
-    if "from `serverlist`" in sql_l:
-        return [dict(r) for r in _SERVERLIST_ROWS]
+    _SQL_PARAMS.append(dict(params or {}))
     if "from `w2200_status`" in sql_l:
         return [dict(r) for r in _STATUS_ROWS]
-    if "from `w2200_screens`" in sql_l:
-        return [dict(r) for r in _SCREENS_ROWS]
+    if "from `w2200_last_screen`" in sql_l:
+        if "where" in sql_l:
+            pid = str((params or {}).get("pid") or "").strip()
+            rows = [dict(r) for r in _LAST_SCREEN_ROWS
+                    if str(r["Program_ID"]) == pid]
+            return rows
+        # список «скрины»: SQL БЕЗ ScreenShot — мок тоже без бинарника
+        return [{k: v for k, v in r.items() if k != "ScreenShot"}
+                for r in _LAST_SCREEN_ROWS]
     if "from `program_options_id`" in sql_l:
         return [dict(r) for r in _POI_ROWS]
     if "from `machines`" in sql_l:
@@ -269,16 +278,74 @@ def test_service() -> None:
           and any("76648" in c for c in miss.get("candidates") or []),
           str(miss))
 
+    # --- скриншоты: w2200_last_screen (PNG в ScreenShot MEDIUMBLOB) ---
+    _SQL_LOG.clear()
+    res = W.screens_last()
+    check("скрины: ошибок нет", not res.get("error"), str(res.get("error")))
+    check("скрины: строка на каждую установку (4)", res["count"] == 4,
+          str(res.get("count")))
+    sql_list = next((s for s in _SQL_LOG
+                     if "from `w2200_last_screen`" in s.lower()
+                     and "where" not in s.lower()), "")
+    check("список «скрины» читается БЕЗ ScreenShot (MEDIUMBLOB не тянем)",
+          "screenshot" not in sql_list.lower(), sql_list[:160])
+    order = [s["program_id"] for s in res["screens"]]
+    check("порядок: свежие сверху, без времени — в конец",
+          order == ["27", "31", "99", "55"], str(order))
+    scr27 = res["screens"][0]
+    check("метаданные: файл и размер из строки",
+          scr27["file_name"] == "W2200_76648_20261221_160530.png"
+          and scr27["size"] == 421000, str(scr27))
+
+    _SQL_LOG.clear()
+    _SQL_PARAMS.clear()
     scr = W.screen_for("76648")
-    check("скрин 76648: строка w2200_screens ID 555",
-          scr.get("screen", {}).get("id") == "555"
-          and "W2200_76648" in scr["screen"]["file_name"], str(scr.get("error")))
+    check("скрин 76648: PNG ИЗ БД (ScreenShot)", not scr.get("error")
+          and scr.get("screen", {}).get("png") == _PNG_76648,
+          str(scr.get("error") or scr.get("screen", {}).get("png")))
+    sql_one = next((s for s in _SQL_LOG
+                    if "from `w2200_last_screen`" in s.lower()
+                    and "where" in s.lower()), "")
+    check("скрин: WHERE Program_ID с параметром (не конкатенация)",
+          "`program_id` = :pid" in sql_one.lower(), sql_one[:160])
+    check("скрин: метаданные строки",
+          scr["screen"]["file_name"] == "W2200_76648_20261221_160530.png"
+          and scr["screen"]["size"] == 421000
+          and scr["installation"]["id"] == "27", str(scr["screen"]))
     scr2 = W.screen_for("72739")
-    check("скрин 72739: флаг предупреждения",
-          scr2.get("screen", {}).get("has_warning") == "1")
-    none = W.screen_for("79999")
-    check("установка без скриншотов — понятная ошибка",
-          none.get("error") and "скриншотов" in none["error"], str(none))
+    check("скрин 72739: bytearray из драйвера -> bytes",
+          scr2.get("screen", {}).get("png") == _PNG_72739,
+          str(scr2.get("error") or type(scr2.get("screen", {}).get("png"))))
+    scr3 = W.screen_for("79999")
+    check("ScreenShot NULL -> png None (метаданные есть)",
+          scr3.get("screen", {}).get("png") is None
+          and scr3.get("screen", {}).get("file_name"), str(scr3.get("screen")))
+    scr4 = W.screen_for("71111")
+    check("ScreenShot не-PNG -> png возвращается как есть",
+          scr4.get("screen", {}).get("png") == b"<html>not a png</html>",
+          str(scr4.get("error") or scr4.get("screen", {}).get("png")))
+    none_row = W.screen_for("77777")
+    check("установка без строки в w2200_last_screen — понятная ошибка",
+          none_row.get("error") and "w2200_last_screen" in none_row["error"],
+          str(none_row))
+
+    # проверки бинарника
+    check("is_png: маркер PNG распознаётся", W.is_png(_PNG_76648))
+    check("is_png: мусор не PNG", not W.is_png(b"<html>not a png</html>"))
+    check("is_png: None/пусто не PNG", not W.is_png(None) and not W.is_png(b""))
+
+    # имя файла для чата
+    check("имя файла из БД (безопасное) используется как есть",
+          W.screenshot_file_name("76648", "27",
+                                 "W2200_76648_20261221_160530.png")
+          == "W2200_76648_20261221_160530.png")
+    check("подозрительное имя -> w2200_<серийный>.png",
+          W.screenshot_file_name("76648", "27", "../etc/passwd")
+          == "w2200_76648.png",
+          W.screenshot_file_name("76648", "27", "../etc/passwd"))
+    check("пустое имя -> w2200_<Program_ID>.png",
+          W.screenshot_file_name("", "27", "")
+          == "w2200_27.png")
 
     text = W.format_status(W.status_all())
     for frag in ("Работаем", "Стоим", "76648", "устарело", "OK",
@@ -291,392 +358,32 @@ def test_service() -> None:
     screens_list = W.format_screens_list(W.screens_last())
     check("формат списка скринов: файлы и размер",
           "W2200_76648_20261221_160530.png" in screens_list
-          and "КБ" in screens_list, screens_list[:200])
+          and "КБ" in screens_list and "76648" in screens_list,
+          screens_list[:200])
     info = W.format_screen_info(scr["installation"], scr["screen"])
-    check("подпись к картинке: файл/размер/время",
+    check("подпись к картинке: файл/размер/время/источник",
           "W2200_76648_20261221_160530.png" in info
-          and "КБ" in info and "получен" in info, info)
+          and "КБ" in info and "получен" in info
+          and "w2200_last_screen" in info, info)
 
-    # таблиц нет -> ошибка с подсказкой миграции (как w2200Data.jsp)
+    # таблиц нет -> ошибка с подсказкой CREATE TABLE (как w2200Data.jsp)
     def _raise(sql, params=None):
-        raise RuntimeError("(1146, \"Table 'resonator.w2200_status' doesn't exist\")")
+        raise RuntimeError("(1146, \"Table 'resonator.w2200_last_screen' "
+                           "doesn't exist\")")
     db_mod.fetchall = _raise
-    res = W.status_all()
-    check("нет таблиц — ошибка с подсказкой миграции",
-          res.get("error") and "sql/2026-12-21_w2200_status_screens.sql"
-          in (res.get("hint") or ""), str(res))
+    res = W.screens_last()
+    check("нет таблиц — ошибка с подсказкой CREATE TABLE",
+          res.get("error") and "w2200_last_screen" in (res.get("hint") or "")
+          and "MEDIUMBLOB" in (res.get("hint") or ""), str(res))
+    res = W.screen_for("76648")
+    check("скрин без таблиц — ошибка с подсказкой",
+          res.get("error") and "w2200_last_screen" in (res.get("hint") or ""),
+          str(res))
     db_mod.fetchall = _mock_fetchall
 
 
 # ==========================================================================
-# 3. Клиент портала Main
-# ==========================================================================
-class _FakeResp:
-    def __init__(self, status_code=200, content=b"", text=""):
-        self.status_code = status_code
-        self.content = content
-        self.text = text
-
-
-class _FakePortalSession:
-    """Имитация requests.Session портала Main.
-
-    POST /CheckUser — вход (user=ID из «пользователи»);
-    GET /w2200Data.jsp — 401 unauthorized без сессии (проверка входа);
-    GET /W2200_screens/<имя> — ститика из КОРНЯ сервера: БЕЗ входа
-    (как Tomcat DefaultServlet; файлы — в self.files);
-    GET /w2200Shot.jsp — PNG по ID строки w2200_screens (с входом).
-    Пароль в вывод теста не печатается.
-    """
-
-    def __init__(self) -> None:
-        self.logged_in = False
-        self.calls: list[tuple] = []
-        self.miss_ids: set[str] = set()
-        self.files: dict[str, bytes] = {}     # ститика в корне сервера
-        self.png = b"\x89PNG\r\n\x1a\n-fake-w2200-screenshot-"
-
-    def post(self, url, data=None, timeout=None, allow_redirects=True, **kw):
-        self.calls.append(("POST", url, dict(data or {})))
-        if url.endswith("/CheckUser"):
-            ok = (data or {}).get("user") == "7" \
-                and (data or {}).get("password") == "svc-pass"
-            self.logged_in = bool(ok)
-            return _FakeResp(200, b"<html/>", "<html>index</html>" if ok
-                             else "<html/>registration")
-        return _FakeResp(404, b"", "not found")
-
-    def get(self, url, params=None, timeout=None, allow_redirects=False, **kw):
-        self.calls.append(("GET", url, dict(params or {})))
-        if "/W2200_screens/" in url:
-            # ститика из корня сервера — БЕЗ входа (Tomcat отдаёт файл)
-            name = url.rsplit("/", 1)[-1]
-            if name in self.files:
-                return _FakeResp(200, self.files[name], "")
-            return _FakeResp(404, b"", "not found")
-        if url.endswith("/w2200Data.jsp"):
-            if self.logged_in:
-                return _FakeResp(200, b'{"generated":"x"}',
-                                 '{"generated":"x"}')
-            return _FakeResp(401, b'{"error":"unauthorized"}',
-                             '{"error":"unauthorized"}')
-        if url.endswith("/w2200Shot.jsp"):
-            if not self.logged_in:
-                return _FakeResp(401, b"unauthorized", "unauthorized")
-            if str((params or {}).get("ID")) in self.miss_ids:
-                return _FakeResp(404, b"", "screenshot not found")
-            return _FakeResp(200, self.png, "")
-        return _FakeResp(404, b"", "not found")
-
-
-def test_main_client() -> None:
-    print("[3] main_client: вход на портал и PNG")
-    import main_client as M
-
-    client = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
-    fake = _FakePortalSession()
-    client.session = fake
-    client.timeout = 5.0
-
-    png = client.get_screenshot(555)
-    check("PNG получен", png == fake.png, f"{png[:20]!r}")
-    posts = [c for c in fake.calls if c[0] == "POST" and c[1].endswith("/CheckUser")]
-    check("вход выполнен POST /CheckUser (user=ID)", len(posts) == 1
-          and posts[0][2].get("user") == "7", str(posts[:1]))
-    gets = [c for c in fake.calls if c[0] == "GET"
-            and c[1].endswith("/w2200Shot.jsp")]
-    check("скриншот запрошен w2200Shot.jsp?ID=555",
-          len(gets) == 1 and gets[0][2].get("ID") == "555", str(gets[:1]))
-
-    # сессия «протухла»: 401 -> повторный вход -> повтор -> PNG
-    fake.logged_in = False
-    fake.calls.clear()
-    png2 = client.get_screenshot(555)
-    check("после 401 — повторный вход и PNG", png2 == fake.png)
-    posts = [c for c in fake.calls if c[0] == "POST" and c[1].endswith("/CheckUser")]
-    check("повторный вход один раз", len(posts) == 1, str(len(posts)))
-
-    fake.miss_ids.add("777")
-    try:
-        client.get_screenshot(777)
-        check("404 — ошибка с текстом", False, "не бросил исключение")
-    except M.MainPortalError as e:
-        check("404 — MainPortalError «не найден»", "не найден" in str(e),
-              str(e))
-
-    bad = M.MainPortalClient(_BASE_URL, "7", "wrong-pass")
-    bad.session = _FakePortalSession()
-    bad.timeout = 5.0
-    try:
-        bad.get_screenshot(555)
-        check("неверный пароль — ошибка", False, "не бросил исключение")
-    except M.MainPortalError as e:
-        check("неверный пароль — MainPortalError «не прошёл»",
-              "не прошёл" in str(e), str(e))
-
-    # не-PNG ответ
-    weird = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
-    wfake = _FakePortalSession()
-    wfake.png = b"<html>not a png</html>"
-    weird.session = wfake
-    weird.timeout = 5.0
-    try:
-        weird.get_screenshot(555)
-        check("не-PNG — ошибка", False, "не бросил исключение")
-    except M.MainPortalError as e:
-        check("не-PNG — MainPortalError «не отдал PNG»",
-              "не отдал PNG" in str(e), str(e))
-
-    # --- статика из КОРНЯ сервера: /W2200_screens/<имя>.png — БЕЗ входа ---
-    stat = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
-    sfake = _FakePortalSession()
-    sfake.files["W2200_76648_20261221_160530.png"] = (
-        b"\x89PNG\r\n\x1a\n-static-from-server-root-")
-    stat.session, stat.timeout = sfake, 5.0
-    png, how = stat.get_screenshot_any(555, "W2200_76648_20261221_160530.png")
-    check("статика из корня сервера: PNG (способ static)",
-          how == "static"
-          and png == sfake.files["W2200_76648_20261221_160530.png"],
-          f"{how}, {png[:30]!r}")
-    posts = [c for c in sfake.calls if c[0] == "POST"]
-    check("статика — БЕЗ входа: POST /CheckUser не выполнялся",
-          not posts, str(posts[:1]))
-    statics = [c for c in sfake.calls if c[0] == "GET"
-               and "/W2200_screens/" in c[1]]
-    check("запрошен /W2200_screens/<имя>.png",
-          len(statics) == 1
-          and statics[0][1].endswith("W2200_76648_20261221_160530.png"),
-          str(statics[:1]))
-
-    # имени в корне нет -> запасной путь w2200Shot.jsp (с входом)
-    fb = M.MainPortalClient(_BASE_URL, "7", "svc-pass")
-    fbfake = _FakePortalSession()               # files пуст, JSP отдаёт png
-    fb.session, fb.timeout = fbfake, 5.0
-    png, how = fb.get_screenshot_any(555, "W2200_76648_x.png")
-    check("статики нет — запасной w2200Shot.jsp (способ jsp)",
-          how == "jsp" and png == fbfake.png, how)
-    posts = [c for c in fbfake.calls if c[0] == "POST"
-             and c[1].endswith("/CheckUser")]
-    check("запасной путь — вход выполнен один раз", len(posts) == 1,
-          str(posts[:1]))
-
-    # подозрительное имя — не запрашивается вовсе
-    try:
-        stat.get_screenshot_static("../etc/passwd")
-        check("подозрительное имя файла — ошибка", False, "не бросил")
-    except M.MainPortalError as e:
-        check("подозрительное имя файла — MainPortalError",
-              "некорректное имя" in str(e), str(e)[:120])
-
-    # имя файла
-    check("имя файла скриншота",
-          M.screenshot_file_name("76648", "555") == "w2200_76648_555.png")
-
-    # автовход: учётка читается из таблицы «пользователи» (мок движка)
-    class _FakeResult:
-        def __init__(self, row):
-            self.row = row
-
-        def mappings(self):
-            return self
-
-        def first(self):
-            return self.row
-
-    class _FakeConn:
-        def __init__(self, row):
-            self.row = row
-
-        def execute(self, sql, params):
-            return _FakeResult(self.row)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class _FakeEngine:
-        def __init__(self, row):
-            self.row = row
-
-        def connect(self):
-            return _FakeConn(self.row)
-
-    db_mod.get_engine = lambda: _FakeEngine(
-        {"ID": "9", "Name": "Оператор", "Password": "op-pass",
-         "AccessLevel": "10"})
-    got = M._autologin_credentials()
-    check("автовход: (ID, Password) из таблицы пользователей",
-          got == ("9", "op-pass"), str(got) if got else "None")
-    db_mod.get_engine = lambda: _FakeEngine(None)
-    check("автовход: без подходящего пользователя — None",
-          M._autologin_credentials() is None)
-    db_mod.get_engine = lambda: None
-
-    # MAIN_BASE_URL не задан -> клиента нет (команда без картинки)
-    saved_settings, saved_client = M.SETTINGS, M._client
-    try:
-        M.SETTINGS = SimpleNamespace(main_base_url="", main_login="",
-                                     main_password="", main_autologin=True,
-                                     main_timeout=30.0, main_verify_ssl=True,
-                                     main_ca_bundle="")
-        M._client = None
-        check("MAIN_BASE_URL пуст — get_client() = None",
-              M.get_client() is None)
-    finally:
-        M.SETTINGS, M._client = saved_settings, saved_client
-
-
-def test_main_client_servers() -> None:
-    print("[3b] main_client: serverlist — перебор всех серверов")
-    import main_client as M
-
-    M.reset_client()
-
-    servers = M.list_app_servers()
-    check("serverlist прочитана: 4 сервера приложений", len(servers) == 4,
-          str(servers))
-    check("URL сервера из IP:Port",
-          any(s["url"] == "http://127.0.0.1:8080" and s["name"] == "D-0215"
-              for s in servers), str(servers))
-    sql = next((s for s in _SQL_LOG if "serverlist" in s.lower()), "")
-    check("отбор Active=1 И Online=1, тип Aplication",
-          "`active` = 1" in sql.lower() and "`online` = 1" in sql.lower()
-          and "aplication" in sql.lower(), sql[:160])
-    check("server_label: 'MES1 (127.0.0.1:8081)'",
-          M.server_label(servers[2]) == "MES1 (127.0.0.1:8081)",
-          M.server_label(servers[2]))
-
-    # клиент на каждый сервер из serverlist
-    pairs = M.get_servers()
-    check("get_servers: сервер+клиент на каждую строку", len(pairs) == 4,
-          str(len(pairs)))
-
-    # PNG: первый сервер не имеет файла (404) — берём у следующего
-    M._clients_by_url.clear()
-    miss, has = _FakePortalSession(), _FakePortalSession()
-    miss.miss_ids.add("555")
-    c1 = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
-    c1.session, c1.timeout = miss, 5.0
-    c2 = M.MainPortalClient(servers[1]["url"], "7", "svc-pass")
-    c2.session, c2.timeout = has, 5.0
-    M._clients_by_url[servers[0]["url"]] = c1
-    M._clients_by_url[servers[1]["url"]] = c2
-    png, server = M.fetch_screenshot(555)
-    check("первый сервер без файла — PNG у второго",
-          png == has.png and server == servers[1],
-          f"{server if isinstance(server, dict) else server!r}")
-    posts = [c for c in has.calls if c[0] == "POST"
-             and c[1].endswith("/CheckUser")]
-    check("вход выполнялся и на втором сервере", len(posts) == 1,
-          str(posts[:1]))
-
-    # --- статика из корня сервера: у второго файл в W2200_screens,
-    #     вход НЕ нужен вовсе (пароль не запрашивается) ---
-    M._clients_by_url.clear()
-    miss_st, has_st = _FakePortalSession(), _FakePortalSession()
-    miss_st.miss_ids.add("555")                     # и через JSP файла нет
-    has_st.files["W2200_76648_555.png"] = b"\x89PNG-static-root-2"
-    c1 = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
-    c1.session, c1.timeout = miss_st, 5.0
-    c2 = M.MainPortalClient(servers[1]["url"], "7", "svc-pass")
-    c2.session, c2.timeout = has_st, 5.0
-    M._clients_by_url[servers[0]["url"]] = c1
-    M._clients_by_url[servers[1]["url"]] = c2
-    png, server = M.fetch_screenshot(555, file_name="W2200_76648_555.png")
-    check("статика из корня второго сервера — PNG без пароля",
-          png == has_st.files["W2200_76648_555.png"]
-          and server == servers[1], f"{png[:20]!r}, {server!r}")
-    posts = [c for c in has_st.calls if c[0] == "POST"]
-    check("на сервере-источнике статики вход НЕ выполнялся",
-          not posts, str(posts[:1]))
-    M._clients_by_url.clear()
-
-    # файла нет НИГДЕ -> «Скрин не найден» с перечнем серверов
-    M._clients_by_url.clear()
-    for s in servers:
-        c = M.MainPortalClient(s["url"], "7", "svc-pass")
-        f = _FakePortalSession()
-        f.miss_ids.add("555")
-        c.session, c.timeout = f, 5.0
-        M._clients_by_url[s["url"]] = c
-    try:
-        M.fetch_screenshot(555)
-        check("нет нигде — исключение", False, "не бросил исключение")
-    except M.MainPortalError as e:
-        msg = str(e)
-        check("нет нигде — «Скрин не найден» + перечень серверов",
-              "Скрин не найден" in msg and "C-0561" in msg and "MES2" in msg,
-              msg[:200])
-        check("нет нигде — причина по каждому серверу",
-              msg.count("файла нет") == 4, msg[:300])
-
-    # недоступный сервер пропускается, PNG берётся у живого:
-    # C-0561 «висит» (ConnectionError), D-0215/MES2 без файла (404)
-    M._clients_by_url.clear()
-    dead = M.MainPortalClient(servers[0]["url"], "7", "svc-pass")
-
-    class _DeadSession:
-        def post(self, *a, **kw):
-            raise requests.ConnectionError("refused")
-
-        def get(self, *a, **kw):
-            raise requests.ConnectionError("refused")
-
-    dead.session = _DeadSession()
-    dead.timeout = 2.0
-    M._clients_by_url[servers[0]["url"]] = dead
-    for idx in (1, 3):
-        c = M.MainPortalClient(servers[idx]["url"], "7", "svc-pass")
-        f = _FakePortalSession()
-        f.miss_ids.add("555")
-        c.session, c.timeout = f, 5.0
-        M._clients_by_url[servers[idx]["url"]] = c
-    ok = M.MainPortalClient(servers[2]["url"], "7", "svc-pass")
-    okf = _FakePortalSession()
-    ok.session, ok.timeout = okf, 5.0
-    M._clients_by_url[servers[2]["url"]] = ok
-    png, server = M.fetch_screenshot(555)
-    check("недоступный сервер пропущен — PNG с живого",
-          png == okf.png and server == servers[2],
-          f"{server!r}")
-
-    # serverlist недоступна + MAIN_BASE_URL не задан -> понятная ошибка
-    saved_settings = M.SETTINGS
-    try:
-        M.SETTINGS = SimpleNamespace(main_base_url="", main_login="",
-                                     main_password="", main_autologin=True,
-                                     main_timeout=30.0, main_verify_ssl=True,
-                                     main_ca_bundle="",
-                                     main_serverlist_table="serverlist",
-                                     main_server_scheme="http",
-                                     main_servers_timeout=10.0)
-        orig_fetchall = db_mod.fetchall
-        db_mod.fetchall = lambda sql, params=None: []
-        M._clients_by_url.clear()
-        try:
-            M.fetch_screenshot(555)
-            check("адресов нет — исключение", False, "не бросил исключение")
-        except M.MainPortalError as e:
-            check("адресов нет — подсказка про serverlist/MAIN_BASE_URL",
-                  "serverlist" in str(e) and "MAIN_BASE_URL" in str(e),
-                  str(e)[:200])
-        # serverlist пуста -> откат на одиночный адрес MAIN_BASE_URL
-        M.SETTINGS = SimpleNamespace(**dict(M.SETTINGS.__dict__,
-                                            main_base_url="http://10.0.0.5:8080"))
-        pairs = M.get_servers()
-        check("serverlist пуста — откат на MAIN_BASE_URL (один сервер)",
-              len(pairs) == 1 and pairs[0][0]["url"] == "http://10.0.0.5:8080",
-              str([p[0] for p in pairs]))
-        db_mod.fetchall = orig_fetchall
-    finally:
-        M.SETTINGS = saved_settings
-        M.reset_client()
-
-
-# ==========================================================================
-# 4. handlers: полный цикл команд в чате
+# 3. handlers: полный цикл команд в чате
 # ==========================================================================
 class _FakeRc:
     def __init__(self) -> None:
@@ -698,24 +405,10 @@ class _FakeRc:
 
 
 def test_handlers() -> None:
-    print("[4] handlers: команды в чате (без пароля)")
-    import main_client as M
+    print("[3] handlers: команды в чате (PNG из БД, без HTTP)")
     import w2200_service as W
     from handlers import CommandHandler
     from rc_client import Incoming
-
-    # клиенты всех серверов из serverlist с фейковыми сессиями: скрин
-    # отдает первый сервер (C-0561) — как в жизни файл есть у того, кому
-    # установка прислала скрин. Файл лежит в КОРНЕ сервера (W2200_screens)
-    # — бот берёт статикой, БЕЗ входа
-    servers = M.list_app_servers()
-    M._clients_by_url.clear()
-    fake_portal = _FakePortalSession()
-    fake_portal.files["W2200_76648_20261221_160530.png"] = fake_portal.png
-    for s in servers:
-        c = M.MainPortalClient(s["url"], "7", "svc-pass")
-        c.session, c.timeout = fake_portal, 5.0
-        M._clients_by_url[s["url"]] = c
 
     fake = _FakeRc()
     h = CommandHandler(fake)  # type: ignore[arg-type]
@@ -742,22 +435,21 @@ def test_handlers() -> None:
           any("Установка 76648" in t for t in fake.sent), str(fake.sent)[:200])
 
     _send("скрины")
-    check("«скрины»: список последних скриншотов",
+    check("«скрины»: список последних скриншотов из w2200_last_screen",
           any("Последние скриншоты установок" in t and "W2200_76648" in t
               for t in fake.sent), str(fake.sent)[:200])
 
-    fake_portal.calls.clear()
     _send("скрин 76648")
-    check("«скрин 76648»: PNG-файл загружен в чат",
-          len(fake.files) == 1 and fake.files[0][1] == fake_portal.png,
+    check("«скрин 76648»: PNG из БД загружен в чат",
+          len(fake.files) == 1 and fake.files[0][1] == _PNG_76648,
           str(fake.files)[:200])
-    check("«скрин 76648» — статика из корня: вход не выполнялся",
-          not any(c[0] == "POST" and c[1].endswith("/CheckUser")
-                  for c in fake_portal.calls),
-          str(fake_portal.calls)[:200])
-    check("«скрин 76648»: подпись с именем файла и сервером-источником",
+    check("«скрин 76648»: имя файла — FileName из w2200_last_screen",
+          fake.files and Path(fake.files[0][0]).name
+          == "W2200_76648_20261221_160530.png",
+          str(fake.files)[:200])
+    check("«скрин 76648»: подпись с именем файла и источником MySQL",
           fake.files and "W2200_76648_20261221_160530.png" in fake.files[0][2]
-          and "C-0561 (127.0.0.1:8084)" in fake.files[0][2],
+          and "w2200_last_screen" in fake.files[0][2],
           str(fake.files)[:300])
     check("пароль в чат не запрашивался",
           not any("пароль" in t.lower() for t in fake.sent),
@@ -768,56 +460,29 @@ def test_handlers() -> None:
           any("[ERR]" in t and "не найдена" in t for t in fake.sent),
           str(fake.sent)[:300])
 
-    # все серверы недоступны (сеть) — метаданные всё равно приходят
-    class _DeadPortal:
-        def get_screenshot(self, screen_id, thumb=False):
-            raise M.MainPortalError("Портал Main недоступен: connection refused")
+    _send("скрин 79999")
+    check("«скрин 79999»: ScreenShot пуст — метаданные + причина",
+          any("W2200_79999_20261221_100000.png" in t and "ScreenShot" in t
+              for t in fake.sent) and not fake.files,
+          str(fake.sent)[:300])
 
-        def get_screenshot_any(self, screen_id, file_name="", thumb=False):
-            raise M.MainPortalError("Портал Main недоступен: connection refused")
+    _send("скрин 71111")
+    check("«скрин 71111»: ScreenShot не PNG — метаданные + причина",
+          any("не PNG" in t for t in fake.sent) and not fake.files,
+          str(fake.sent)[:300])
 
-    saved = dict(M._clients_by_url)
-    try:
-        M._clients_by_url.clear()
-        for s in servers:
-            M._clients_by_url[s["url"]] = _DeadPortal()
-        _send("скрин 76648")
-        check("серверы недоступны — метаданные + причина",
-              any("W2200_76648_20261221_160530.png" in t
-                  and "недоступен" in t for t in fake.sent)
-              and not fake.files, str(fake.sent)[:300])
-    finally:
-        M._clients_by_url.clear()
-        M._clients_by_url.update(saved)
-
-    # файла нет ни на одном сервере — «скрин не найден»
-    try:
-        M._clients_by_url.clear()
-        for s in servers:
-            c = M.MainPortalClient(s["url"], "7", "svc-pass")
-            f = _FakePortalSession()
-            f.miss_ids.add("555")
-            c.session, c.timeout = f, 5.0
-            M._clients_by_url[s["url"]] = c
-        _send("скрин 76648")
-        check("файла нет нигде — «Скрин не найден» в чате",
-              any("W2200_76648_20261221_160530.png" in t
-                  and "Скрин не найден" in t for t in fake.sent)
-              and not fake.files, str(fake.sent)[:400])
-    finally:
-        M._clients_by_url.clear()
-        M._clients_by_url.update(saved)
-
-    M.reset_client()
+    _send("скрин 77777")
+    check("«скрин 77777»: строки нет — понятная ошибка",
+          any("[ERR]" in t and "w2200_last_screen" in t for t in fake.sent),
+          str(fake.sent)[:300])
 
 
 # ==========================================================================
 def main() -> None:
-    print("Тесты W2200: состояние установок ПСИ и скриншоты")
+    print("Тесты W2200: состояние установок ПСИ; скриншоты — PNG из "
+          "MySQL (w2200_last_screen)")
     test_parser()
     test_service()
-    test_main_client()
-    test_main_client_servers()
     test_handlers()
     print()
     if _FAILS:

@@ -1,6 +1,6 @@
 # RocketBot — техническая документация
 
-> Версия документа: 1.1 (декабрь 2026). Ветка: `feat/w2200-status-screens`.
+> Версия документа: 1.2 (декабрь 2026). Ветка: `feat/w2200-last-screen-db`.
 > Руководство для конечных пользователей вынесено в отдельный файл:
 > [Руководство пользователя](user_guide.md).
 
@@ -254,8 +254,7 @@ HTTP-сервер оповещений от оборудования.
 | `docsweb_client.py` | HTTP-клиент REST API сервера документации Documentation_Editor: cookie-сеансы `de_session`, повторный вход после 401, программы/статьи/ревизии/история/экспорт |
 | `docsweb_service.py` | Режим документации в чате: права (роль «Администратор»), сессии, форматирование, confirm-поток опасных операций (аналог `sqlweb_service`) |
 | `docsweb_commands.py` | Сохранённые команды режима документации: именованные шаблоны команд с параметрами `$1`/`$имя`, JSON-хранилище |
-| `w2200_service.py` | Состояние установок ПСИ W2200: `w2200_status`/`w2200_screens`/`Program_Options_ID`/`machines` (только чтение, как w2200Data.jsp сервера Main): последняя запись каждой камеры, свежесть, разрешение установки (серийный/ID/IP), форматирование |
-| `main_client.py` | HTTP-клиент серверов приложений Main: адреса из таблицы `serverlist` БД (тип Application, Active=1, Online=1; запасной `MAIN_BASE_URL`), вход POST /CheckUser, поиск PNG `w2200Shot.jsp?ID=..` на ВСЕХ серверах по очереди, повторный вход после 401 |
+| `w2200_service.py` | Состояние установок ПСИ W2200: `w2200_status`/`Program_Options_ID`/`machines` (только чтение, как w2200Data.jsp сервера Main) + скриншоты экранов из `w2200_last_screen` (ScreenShot MEDIUMBLOB — сам PNG, PRIMARY KEY Program_ID — последний скрин установки): последняя запись каждой камеры, свежесть, разрешение установки (серийный/ID/IP), PNG из БД, форматирование |
 
 ### 3.7. `pdf_render.py`
 
@@ -378,16 +377,19 @@ Rocket.Chat + телеметрия bot_engagement_events (intent, отклик, 
 
 Имена таблиц переопределяются `DB_*_TABLE` в `.env`.
 
-Таблицы сервера Main (ветка w2200-status-screens, только чтение):
-`w2200_status` (состояние камер RUN/STOP, Set/Actual, SetTemp/ActualTemp,
-Alarm OK/WARNING/ERROR), `w2200_screens` (метаданные скриншотов: FileName,
-Size, HasWarning/HasError), `Program_Options_ID` (справочник установок:
-ID/Serial/IP/Machine_Type), `machines` (имена машин), `serverlist`
-(адреса серверов приложений: ID/Name/IP/Port/Active/Online/Type).
-PNG-файлы скриншотов лежат на дисках серверов приложений и ищутся
-на каждом из них (`main_client.py`).
-Создание таблиц — миграция `sql/2026-12-21_w2200_status_screens.sql`
-сервера Main.
+Таблицы сервера Main (только чтение): `w2200_status` (состояние камер
+RUN/STOP, Set/Actual, SetTemp/ActualTemp, Alarm OK/WARNING/ERROR),
+`w2200_last_screen` (ПОСЛЕДНИЙ актуальный скриншот каждой установки:
+`Program_ID` VARCHAR(20) PRIMARY KEY, `Serial`, `IP`, `FileName`,
+`Size`, `ScreenShot` MEDIUMBLOB — сам PNG, `DateTime`, `ServerTime`;
+MyISAM, cp1251), `Program_Options_ID` (справочник установок:
+ID/Serial/IP/Machine_Type), `machines` (имена машин).
+Скриншоты читаются ИЗ БД (колонка ScreenShot) — бот не ходит на серверы
+приложений; журнал `w2200_screens` (метаданные, PNG на дисках серверов)
+больше ботом не читается — его заменила `w2200_last_screen`.
+Создание: `w2200_status` — миграция `sql/2026-12-21_w2200_status_screens.sql`
+сервера Main; `w2200_last_screen` — CREATE TABLE с `PRIMARY KEY
+(Program_ID)` и `ScreenShot` MEDIUMBLOB на сервере Main.
 
 ### 5.3. Таблицы авторизации и телеметрии
 
@@ -842,12 +844,22 @@ curl -X POST http://localhost:8085/alert \
 ## 11. Установки W2200: состояние и скриншоты
 
 Референс — модуль «Состояние установки W2200» сервера
-[Main](https://github.com/ShadoVolf/Main) (ветка w2200-status-screens:
-`W2200Status.java`, w2200.jsp / w2200Data.jsp / w2200Shot.jsp,
-psiInstallations.jsp). Данные пишет клиент JavaSync_New (цикл
+[Main](https://github.com/ShadoVolf/Main) (`W2200Status.java`,
+w2200.jsp / w2200Data.jsp). Данные пишет клиент JavaSync_New (цикл
 ScreenShotSync): состояние камер — в `w2200_status` (по строке на камеру),
-скриншоты экрана — PNG на диск сервера-получателя + метаданные в
-`w2200_screens`. Адреса серверов приложений — в `serverlist`.
+последний актуальный скриншот экрана каждой установки — строка в
+`w2200_last_screen` (`Program_ID` PRIMARY KEY, сервер Main переписывает
+её при каждом новом скрине): сам PNG в колонке `ScreenShot` MEDIUMBLOB,
+рядом FileName/Size/Serial/IP/DateTime/ServerTime.
+
+**Скриншоты читаются ИЗ MySQL** (как остальные данные): бот не ходит на
+серверы приложений — ни `/W2200_screens/<имя>.png`, ни `w2200Shot.jsp`,
+таблица `serverlist`, вход `POST /CheckUser` и автовход не задействованы
+(модуль `main_client.py` удалён вместе с настройками `MAIN_*`).
+«Скрин не найден» из-за недоступного сервера/сессии исчезает как класс.
+Прежний журнал `w2200_screens` (метаданные, PNG на дисках серверов)
+ботом больше не читается — для команд `скрин`/`скрины` его целиком
+заменила `w2200_last_screen`.
 
 ### 11.1. Сервис (`w2200_service.py`)
 
@@ -861,50 +873,31 @@ ScreenShotSync): состояние камер — в `w2200_status` (по ст�
   серийного номера, Program_ID или IP из `Program_Options_ID` (Serial='User'
   отфильтровываются); несколько попаданий — ошибка с вариантами,
   ноль — ошибка со списком установок с данными W2200;
-* `screens_last()` — как `screens` в w2200Data.jsp: последний скриншот
-  каждой установки (`W2200_SCREENS_LIMIT` строк по ID DESC);
-* таблиц нет → ответ с подсказкой выполнить на сервере Main миграцию
-  `sql/2026-12-21_w2200_status_screens.sql` (как подсказка w2200Data.jsp).
+* `screens_last()` — все строки `w2200_last_screen` БЕЗ колонки
+  ScreenShot (MEDIUMBLOB не тянем списком): таблица — сама и есть
+  «последний скрин» каждой установки; сортировка — свежие сверху
+  (ServerTime/DateTime), формат — файл/размер/время;
+* `screen_for(<№>)` — строка `w2200_last_screen` установки С бинарником:
+  `SELECT … ScreenShot … WHERE Program_ID = :pid` → метаданные
+  + `png` (bytes|None); размер — `Size` (при NULL — длина бинарника);
+* `is_png` — проверка маркера `\x89PNG\r\n\x1a\n` (ScreenShot может
+  быть NULL/не-PNG — бот отвечает метаданными с понятной причиной);
+* `screenshot_file_name` — имя файла для чата: `FileName` из БД
+  (безопасные символы A-Za-z0-9._-), иначе `w2200_<серийный|ID>.png`;
+* таблиц нет → ответ с подсказкой (w2200_status — миграция
+  `sql/2026-12-21_w2200_status_screens.sql`; w2200_last_screen —
+  CREATE TABLE с PRIMARY KEY (Program_ID) и ScreenShot MEDIUMBLOB
+  на сервере Main).
 
-### 11.2. Клиент серверов приложений (`main_client.py`)
+### 11.2. Получение PNG — из БД, а не с сервера
 
-PNG лежит на диске ТОГО сервера приложений, который принял скрин
-(`UploadScreenShot` пишет файл локально, метаданные — в общую БД), и
-отдаётся порталом (`w2200Shot.jsp?ID=<строка w2200_screens>`,
-авторизация `loginuser` AccessLevel <= 10). Поэтому адреса серверов
-берутся из БД АВТОМАТИЧЕСКИ:
-
-* `list_app_servers()` — таблица `serverlist` MySQL-БД бота (как
-  `Servers.listServers("Aplication")` / `getActiveServer` портала Main):
-  тип Application (в таблице пишется 'Aplication'), `Active=1` И
-  `Online=1`; при ошибке читается и написание `ServerList` (регистр
-  имён таблиц в MySQL). URL = `MAIN_SERVER_SCHEME://IP:Port`;
-* `fetch_screenshot(ID)` — перебор ВСЕХ серверов по очереди (как
-  `restoreFromServers` в ArchiveFileDownload портала Main): сервер без
-  файла/недоступный пропускается, отдаёт тот, у которого файл есть
-  (его имя — в подписи картинки); нет нигде — `MainPortalError`
-  «Скрин не найден» с перечнем серверов и причиной по каждому;
-* `serverlist` недоступна/пуста — откат на одиночный `MAIN_BASE_URL`
-  из .env (`get_servers()`); ни того, ни другого — понятная ошибка
-  с подсказкой. Клиенты кэшируются по адресу (`_clients_by_url`),
-  `reset_client()` чистит кэш (смена MAIN_* в веб-консоли).
-
-Вход бот выполняет сам на каждом сервере — в чат пароль не вводится:
-
-1. `MAIN_LOGIN`/`MAIN_PASSWORD` из `.env` — сервисная учётка (Login —
-   ID пользователя из «пользователи», как `user` в форме входа);
-2. пусто — автовход: учётка читается из «пользователи» MySQL напрямую
-   (ID+Password, AccessLevel <= 10, наименьшие права из подходящих) —
-   тот же приём, что автовход web-интерфейсов psiInstallations.jsp
-   (`webLogin` из psiInstallationsData.jsp). `MAIN_AUTOLOGIN=false`
-   отключает.
-
-Логин: `POST /CheckUser` (user/password); успех проверяется по
-`w2200Data.jsp` (не 401/`unauthorized`). При 401 на `w2200Shot.jsp`
-клиент входит заново и повторяет запрос один раз. 404 — понятная ошибка
-(«Скриншот не найден…»), не-PNG — ошибка «не отдал PNG». Таймаут одного
-сервера при переборе — `MAIN_SERVERS_TIMEOUT` (зависший сервер не
-задерживает проверку остальных). Пароль не логируется.
+Колонка `ScreenShot` читается тем же SQLAlchemy-движком, что остальные
+таблицы (`db.fetchall`, параметры — `Program_ID` установки): драйвер
+MySQL отдаёт MEDIUMBLOB как `bytes` (memoryview/bytearray приводятся),
+одна строка на установку (PRIMARY KEY) — объём передачи равен размеру
+PNG. Файл сохраняется во временный файл в `reports_dir`, отправляется в
+чат через `upload_file` и удаляется. HTTP-запросов нет вовсе — таймауты
+серверов, перебор serverlist и повторные входы не нужны.
 
 ### 11.3. Команды и обработчик (`handlers._do_w2200`)
 
@@ -912,8 +905,8 @@ PNG лежит на диске ТОГО сервера приложений, к�
 | --- | --- |
 | `w2200` / `состояние установок` / `статус камер` | таблица состояния всех установок (`status_all`) |
 | `w2200 <№>` | `status_for` — серийный/ID/IP одной установки |
-| `скрин <№>` / `w2200 скрин <№>` | `screen_for` + `fetch_screenshot(ID)` → PNG в чат через `upload_file` с подписью (файл, размер, время, флаги, сервер-источник) |
-| `скрины` / `w2200 скрины` | `screens_last` — список последних скриншотов |
+| `скрин <№>` / `w2200 скрин <№>` | `screen_for` → PNG из `w2200_last_screen.ScreenShot` в чат через `upload_file` с подписью (файл, размер, время, источник) |
+| `скрины` / `w2200 скрины` | `screens_last` — список последних скриншотов из `w2200_last_screen` |
 
 Разбор — `parse_w2200` в `chat_parser.py` (перед остальными интентами:
 ключевые слова `w2200` / `скрин…` / `состояние установок`; номер —
@@ -1032,17 +1025,16 @@ IP / `id` / серийный, «2200» из w2200 номером не стано
 
 | Ключ | По умолчанию | Описание |
 | --- | --- | --- |
-| `MAIN_BASE_URL` | — | Адрес портала Main для PNG-скриншотов; пусто = команды работают, картинка не запрашивается |
-| `MAIN_LOGIN` / `MAIN_PASSWORD` | — | Сервисная учётка портала (Login — ID из «пользователи»); пусто = автовход из БД |
-| `MAIN_AUTOLOGIN` | `true` | Автовход учёткой из таблицы «пользователи» (ID+Password, AccessLevel <= 10) |
-| `MAIN_TIMEOUT` | `30` | Таймаут HTTP-запросов к порталу, сек |
-| `MAIN_VERIFY_SSL` / `MAIN_CA_BUNDLE` | `true` / — | SSL портала |
 | `DB_W2200_STATUS_TABLE` | `w2200_status` | Журнал состояния камер |
-| `DB_W2200_SCREENS_TABLE` | `w2200_screens` | Журнал метаданных скриншотов |
+| `DB_W2200_LAST_SCREEN_TABLE` | `w2200_last_screen` | Последний скрин каждой установки: PNG в колонке `ScreenShot` (MEDIUMBLOB), `Program_ID` PRIMARY KEY |
 | `DB_PROGRAM_OPTIONS_TABLE` | `Program_Options_ID` | Справочник установок |
 | `DB_MACHINES_TABLE` | `machines` | Справочник машин |
 | `W2200_FRESH_MINUTES` | `30` | Свежесть последней записи камеры, мин |
-| `W2200_STATUS_LIMIT` / `W2200_SCREENS_LIMIT` | `600` / `60` | Строк журналов, читаемых за один запрос |
+| `W2200_STATUS_LIMIT` | `600` | Строк `w2200_status`, читаемых за один запрос |
+
+Настройки прежнего HTTP-получения PNG (`MAIN_*` — адреса, учётка,
+автовход, таймауты, serverlist) удалены: картинки больше не запрашиваются
+с серверов приложений.
 
 ---
 
@@ -1076,15 +1068,12 @@ IP / `id` / серийный, «2200» из w2200 номером не стано
      query_history).
 4. **Alert-сервер**: опциональный токен `X-Alert-Token`; `GET /health`
    без авторизации (только факт живости).
-5. **Установки W2200 (скриншоты)**: команды `w2200` / `скрин <№>` доступны
-   в личном чате без ввода пароля — данные читаются из MySQL учёткой бота
-   (права `SELECT`). Для PNG бот сам входит на портал Main: либо сервисной
-   учёткой `MAIN_LOGIN`/`MAIN_PASSWORD`, либо автовходом учёткой из таблицы
-   «пользователи» (ID+Password, AccessLevel <= 10) — тот же механизм, что
-   «автовход» psiInstallations.jsp (webLogin читает Name/Password из этой
-   же таблицы); автовход отключается `MAIN_AUTOLOGIN=false`. Пароль
-   портала не логируется, в чат не попадает; все запросы — только чтение
-   (`GET w2200Shot.jsp`, `w2200Data.jsp`).
+5. **Установки W2200 (состояние и скриншоты)**: команды `w2200` /
+   `скрин <№>` доступны в личном чате без ввода пароля — и состояние,
+   и PNG-картинка читаются из MySQL учёткой бота (права `SELECT`,
+   таблица `w2200_last_screen`, колонка `ScreenShot`). На серверы
+   приложений бот не ходит: HTTP-запросов, входа и паролей нет вовсе
+   (настройки `MAIN_*` удалены вместе с модулем `main_client.py`).
 
 ---
 
@@ -1142,8 +1131,9 @@ docker run -d --name rocketbot --env-file .env -v ./reports:/app/reports rocketb
 ### 14.5. Чек-лист после развёртывания
 
 1. `.env`: `RC_*`, `DB_*`, при необходимости `LLM_*`, `SQLWEB_*`,
-   `DOCSWEB_*` (режим документации), `MAIN_*` (скриншоты W2200),
-   `WEB_UI_PASSWORD`, `ALERT_*`.
+   `DOCSWEB_*` (режим документации),
+   `WEB_UI_PASSWORD`, `ALERT_*` (для `w2200`/`скрин` ничего сверх `DB_*`
+   не нужно — картинки читаются из MySQL).
 2. В Sql-web-client создать сервисную учётку бота (рекомендуется роль
    `admin`) и указать её в `SQLWEB_LOGIN`/`SQLWEB_PASSWORD`.
 3. `python main.py --check` — код 0.

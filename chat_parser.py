@@ -51,7 +51,7 @@ _SEARCH_SPEC_RE = re.compile(
 
 _PROTOCOL_KW_RE = re.compile(r"протокол", re.I)
 _TCHX_KW_RE = re.compile(r"\b(?:тчх|tchx|график\w*|замер\w*)\b", re.I)
-# --- состояние установок W2200 (таблицы w2200_status/w2200_screens) ----------
+# --- состояние установок W2200 (таблицы w2200_status/w2200_last_screen) ------
 _W2200_KW_RE = re.compile(r"\bw2200\b", re.I)
 _SCREEN_KW_RE = re.compile(
     r"\b(?:скрин\w*|снимок\w*|screens?|shots?)\b", re.I)

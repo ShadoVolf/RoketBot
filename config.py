@@ -252,62 +252,31 @@ class Settings:
     # PDF-файлом (в чате — превью)
     docsweb_pdf_chars_min: int = _get_int("DOCSWEB_PDF_CHARS_MIN", 1200)
 
-    # --- Main: состояние установок W2200 и скриншоты -------------------------
-    # Таблицы журналов сервера Main (ветка w2200-status-screens; заполняет
-    # клиент JavaSync_New цикл ScreenShotSync, см. W2200Status.java):
-    #   w2200_status  — состояние камер (RUN/STOP, температуры, тревоги);
-    #   w2200_screens — метаданные скриншотов (PNG лежат на диске сервера).
-    # Бот читает их напрямую из MySQL (как остальные таблицы) — команды
-    # `w2200` / `скрин <№ установки>` работают без пароля в чате.
+    # --- Main: состояние установок W2200 и скриншоты --------------------------
+    # Таблицы сервера Main (заполняет клиент JavaSync_New цикл ScreenShotSync,
+    # см. W2200Status.java):
+    #   w2200_status       — состояние камер (RUN/STOP, температуры, тревоги);
+    #   w2200_last_screen  — ПОСЛЕДНИЙ актуальный скриншот каждой установки:
+    #                        PRIMARY KEY Program_ID (одна строка на установку,
+    #                        сервер переписывает её при каждом новом скрине),
+    #                        сам PNG — в колонке ScreenShot (MEDIUMBLOB);
+    #                        рядом FileName/Size/DateTime/ServerTime.
+    # Бот читает их напрямую из MySQL (как остальные таблицы): картинка
+    # приходит ИЗ БД, к серверам приложений бот НЕ ходит — команды
+    # `w2200` / `скрин <№ установки>` работают без пароля и без HTTP.
     w2200_status_table: str = _get_table("DB_W2200_STATUS_TABLE", "w2200_status")
-    w2200_screens_table: str = _get_table("DB_W2200_SCREENS_TABLE", "w2200_screens")
+    w2200_last_screen_table: str = _get_table(
+        "DB_W2200_LAST_SCREEN_TABLE", "w2200_last_screen")
     # справочник установок сервера Main (Serial -> Program_ID) и машин
     program_options_table: str = _get_table(
         "DB_PROGRAM_OPTIONS_TABLE", "Program_Options_ID")
     machines_table: str = _get_table("DB_MACHINES_TABLE", "machines")
-    # Свежесть последней записи камеры, минут (как FRESH_MINUTES w2200Data.jsp)
+    # Свежесть последней записи камеры/скриншота, минут (как FRESH_MINUTES
+    # w2200Data.jsp)
     w2200_fresh_minutes: float = _get_float("W2200_FRESH_MINUTES", 30.0)
-    # Сколько последних строк w2200_status/w2200_screens читать за один запрос
-    # (как STATUS_LIMIT/SCREENS_LIMIT в w2200Data.jsp)
+    # Сколько последних строк w2200_status читать за один запрос
+    # (как STATUS_LIMIT в w2200Data.jsp)
     w2200_status_limit: int = _get_int("W2200_STATUS_LIMIT", 600)
-    w2200_screens_limit: int = _get_int("W2200_SCREENS_LIMIT", 60)
-
-    # --- Main: серверы приложений (получение PNG-скриншотов) ------------------
-    # Скриншот лежит на диске сервера приложений Main и отдаётся порталом
-    # (w2200Shot.jsp?ID=..), страница требует входа. АДРЕСА СЕРВЕРОВ
-    # БЕРУТСЯ ИЗ ТАБЛИЦЫ serverlist БД БОТА АВТОМАТИЧЕСКИ: тип Application
-    # (в таблице пишется 'Aplication'), Active=1 И Online=1 — как
-    # Servers.listServers("Aplication") на портале Main; PNG ищется на ВСЕХ
-    # серверах по очереди, отдаёт тот, у которого файл есть.
-    # MAIN_BASE_URL — запасной одиночный адрес, если таблицы serverlist
-    # нет (или она пуста). Бот входит сам:
-    #   1) сервисная учётка MAIN_LOGIN/MAIN_PASSWORD из .env (Login — ID
-    #      пользователя из таблицы «пользователи», как в форме входа);
-    #   2) пусто — АВТОВХОД: учётка берётся из таблицы «пользователи»
-    #      напрямую (ID+Password, доступ с AccessLevel <= 10) — тот же
-    #      приём, что автовход web-интерфейсов psiInstallations.jsp.
-    # Пароль в чат вводить НЕ нужно (MAIN_AUTOLOGIN=false отключает п.2).
-    # Ни serverlist, ни MAIN_BASE_URL -> команда «скрин» показывает
-    # метаданные из БД без PNG-картинки.
-    main_base_url: str = _get("MAIN_BASE_URL")
-    main_login: str = _get("MAIN_LOGIN")
-    main_password: str = _get("MAIN_PASSWORD")
-    main_autologin: bool = _get("MAIN_AUTOLOGIN", "true").lower() not in (
-        "0", "false", "no", "off")
-    main_timeout: float = _get_float("MAIN_TIMEOUT", 30.0)
-    main_verify_ssl: bool = _get("MAIN_VERIFY_SSL", "true").lower() not in (
-        "0", "false", "no", "off")
-    main_ca_bundle: str = _get("MAIN_CA_BUNDLE")
-    # Таблица адресов серверов приложений (serverlist в дампе БД; в коде
-    # Main используется написание ServerList — при ошибке читаются оба)
-    main_serverlist_table: str = _get_table("MAIN_SERVERLIST_TABLE",
-                                           "serverlist")
-    # схема URL для серверов из serverlist (портал за HTTPS-прокси — https)
-    main_server_scheme: str = _get("MAIN_SERVER_SCHEME", "http").strip() \
-        or "http"
-    # таймаут запроса к ОДНОМУ серверу при переборе (зависший сервер не
-    # должен задерживать проверку остальных; MAIN_TIMEOUT — одиночный адрес)
-    main_servers_timeout: float = _get_float("MAIN_SERVERS_TIMEOUT", 10.0)
 
     # --- Прочее -------------------------------------------------------------
     # Пустое значение (строка "BOT_REPORTS_DIR=" из веб-консоли) — откат

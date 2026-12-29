@@ -13,7 +13,6 @@ import chat_parser
 import error_log_service
 import graph_service
 import interval_service
-import main_client
 import pdf_render
 import protocol_service
 import spec_service
@@ -24,7 +23,6 @@ import w2200_service
 import docsweb_service
 from sqlweb_client import SqlWebError
 from docsweb_client import DocsWebError
-from main_client import MainPortalError
 from chat_parser import parse as _parse_commands
 from chat_parser import mask_password
 from chat_parser import mask_docsweb_password
@@ -729,11 +727,12 @@ class CommandHandler:
 
     # ------------------------------------------------------- установки W2200
     def _do_w2200(self, room_id: str, params: dict) -> None:
-        """Состояние установок ПСИ (w2200_status) и скриншоты (w2200_screens).
+        """Состояние установок ПСИ (w2200_status) и скриншоты
+        (w2200_last_screen).
 
-        Команды работают без пароля: состояние читается из MySQL напрямую,
-        PNG-скриншот бот забирает с серверов приложений Main сам
-        (main_client.py, адреса — из таблицы serverlist БД).
+        Команды работают без пароля: и состояние, и PNG-скриншот читаются
+        из MySQL напрямую (картинка — из колонки ScreenShot MEDIUMBLOB
+        таблицы w2200_last_screen; на серверы приложений бот не ходит).
         """
         cmd = (params or {}).get("cmd") or "status"
         inst = (params or {}).get("inst")
@@ -755,33 +754,36 @@ class CommandHandler:
         self.client.send_long(room_id, w2200_service.format_status(res))
 
     def _w2200_screen(self, room_id: str, inst: Optional[str]) -> None:
-        """Последний скриншот установки: метаданные из БД + PNG в чат.
+        """Последний скриншот установки: PNG ИЗ MySQL (w2200_last_screen).
 
-        PNG ищется на ВСЕХ серверах приложений из serverlist (Active=1,
-        Online=1, тип Application): файл лежит на диске того сервера,
-        куда установка прислала скрин. Основной путь — статика из
-        КОРНЯ сервера (/W2200_screens/<имя>.png, без пароля: папку
-        наполняет сервер Main, ветка fix/w2200-screens-webapp-root);
-        запасной — w2200Shot.jsp?ID=<строка> с входом (main_client.
-        fetch_screenshot). Ни один сервер не отдал PNG
-        -> «Скрин не найден» с перечнем проверенных серверов.
+        Картинка — колонка ScreenShot (MEDIUMBLOB) строки установки в
+        таблице w2200_last_screen (PRIMARY KEY Program_ID; сервер Main
+        переписывает её при каждом новом скрине). HTTP к серверам
+        приложений не выполняется вовсе: ни /W2200_screens/<имя>.png,
+        ни w2200Shot.jsp — адреса serverlist, вход и пароль не нужны.
+        ScreenShot пустой/не PNG — понятная ошибка в чат.
         """
         res = w2200_service.screen_for(inst or "")
         if res.get("error"):
             self.client.send_long(room_id, w2200_service.format_error(res))
             return
         installation, screen = res["installation"], res["screen"]
-        try:
-            png, server = main_client.fetch_screenshot(
-                int(screen["id"]),
-                file_name=str(screen.get("file_name") or "").strip())
-        except MainPortalError as e:
-            log.warning("Скриншот W2200 (строка ID %s): %s", screen["id"], e)
-            info = w2200_service.format_screen_info(installation, screen)
-            self.client.send_long(room_id, info + f"\n[!] {e}")
+        png = screen.get("png")
+        info = w2200_service.format_screen_info(installation, screen)
+        if not png:
+            log.warning("Скрин W2200: у установки %s ScreenShot пуст "
+                        "(w2200_last_screen)", installation.get("id"))
+            self.client.send_long(room_id, info + (
+                "\n[!] В w2200_last_screen строка установки есть, а "
+                "ScreenShot пуст (NULL) — картинка ещё не записана"))
             return
-        info = w2200_service.format_screen_info(
-            installation, screen, server_note=main_client.server_label(server))
+        if not w2200_service.is_png(png):
+            log.warning("Скрин W2200: у установки %s ScreenShot не PNG "
+                        "(w2200_last_screen)", installation.get("id"))
+            self.client.send_long(room_id, info + (
+                "\n[!] ScreenShot в w2200_last_screen — не PNG "
+                f"({len(png)} байт, начинается {png[:8]!r})"))
+            return
         path = self._save_w2200_png(png, installation, screen)
         if not path:
             self.client.send_long(
@@ -806,9 +808,10 @@ class CommandHandler:
         try:
             folder = SETTINGS.reports_dir
             folder.mkdir(parents=True, exist_ok=True)
-            name = main_client.screenshot_file_name(
+            name = w2200_service.screenshot_file_name(
                 installation.get("serial") or installation.get("id"),
-                screen.get("id"))
+                str(screen.get("program_id") or ""),
+                str(screen.get("file_name") or ""))
             path = folder / name
             path.write_bytes(png)
             return path
